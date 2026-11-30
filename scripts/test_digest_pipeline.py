@@ -1405,6 +1405,61 @@ def test_recent_publication_keeps_result_previewed_by_earlier_summary() -> None:
               and rejected["matched_story"]["url"] == original["url"], rejected)
 
 
+def test_recent_publication_blocks_repeat_of_announced_future_mandate() -> None:
+    """A summary sentence naming a date after the candidate's is reported, not a preview.
+
+    Regression for 2026-11-25/27 Agents: Google's post made the Workspace MCP
+    servers generally available and required AI agents to use them from
+    February 1, 2027; a 11-27 Wired-style write-up of that mandate re-ran as the
+    lead because the mandate sentence was dropped as a preview and the article
+    was three days after the announcement.
+    """
+    original = {
+        "title": "Simplifying agent access while keeping organizations in control: MCP servers, "
+                 "CLI and more",
+        "event": "Google announced new ways for AI agents to access Google Workspace",
+        "summary": "Google made its Workspace MCP servers generally available on November 24. "
+                   "AI agents must use the Workspace MCP servers to access Gmail, Drive and "
+                   "Calendar from February 1, 2027.",
+        "url": "https://workspace.google.com/blog/product-announcements/simplifying-agent-access",
+        "editorial_significance": "high", "date_published": "2026-11-24",
+        "date_confirmed": "2026-11-24",
+    }
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-11-25"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['agentic-platform']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [original],
+        }))
+        run_dir = root / catalog.TOPICS["agentic-platform"]["category"] / "2026-11-27"
+        run_dir.mkdir(parents=True)
+        repeat = {
+            "title": "Google Will Make AI Agents Use Its Workspace MCP Servers. The Gmail One "
+                     "Can't Send Email",
+            "event": "Google will require AI agents to use its Workspace MCP servers from "
+                     "February 1, 2027",
+            "event_terms": ["Workspace MCP servers", "February 1, 2027"],
+            "url": "https://www.wired.example/story/google-workspace-mcp-servers-agents",
+            "editorial_significance": "high", "date_published": "2026-11-27",
+        }
+        unrelated = {
+            "title": "Anthropic adds scheduled tasks to Claude agents",
+            "event": "Anthropic lets Claude agents run scheduled background tasks",
+            "event_terms": ["Anthropic", "scheduled tasks"],
+            "url": "https://example.com/2026/11/27/claude-scheduled-tasks",
+            "editorial_significance": "medium", "date_published": "2026-11-27",
+        }
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(
+                catalog.TOPICS["agentic-platform"], [copy.deepcopy(repeat), copy.deepcopy(unrelated)],
+                run_dir)
+        check([item["url"] for item in queue] == [unrelated["url"]], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == repeat["url"]
+              and rejected["matched_story"]["url"] == original["url"], rejected)
+
 
 def test_fetch_alternate_repeating_published_story_is_not_assigned() -> None:
     """Another outlet's headline for a new candidate cannot re-run a published story.
@@ -4426,6 +4481,7 @@ def main() -> None:
         test_world_continuation_naming_published_rare_entity_is_a_repeat,
         test_section_front_is_not_a_same_event_key,
         test_recent_publication_keeps_result_previewed_by_earlier_summary,
+        test_recent_publication_blocks_repeat_of_announced_future_mandate,
         test_recent_publication_blocks_repeat_sharing_precise_figures,
         test_fetch_alternate_repeating_published_story_is_not_assigned,
         test_phase_two_ledger_drops_redated_url_of_covered_article,

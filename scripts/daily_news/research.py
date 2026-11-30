@@ -1401,9 +1401,10 @@ _MONTH_DAY = re.compile(rf"\b{_MONTH}\s+(\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(\d
 _DAY_MONTH = re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+{_MONTH}(?:,?\s+(\d{{4}}))?")
 
 
-def _mentions_later_date(sentence: str, story_day: date) -> bool:
+def _named_dates(sentence: str, story_day: date) -> list[date]:
     found = [(month, day, year) for month, day, year in _MONTH_DAY.findall(sentence)]
     found += [(month, day, year) for day, month, year in _DAY_MONTH.findall(sentence)]
+    named_dates = []
     for month, day, year in found:
         try:
             named = date(int(year) if year else story_day.year,
@@ -1412,18 +1413,27 @@ def _mentions_later_date(sentence: str, story_day: date) -> bool:
             continue
         if not year and named < story_day - timedelta(days=180):
             named = named.replace(year=named.year + 1)
-        if named > story_day:
-            return True
-    return False
+        named_dates.append(named)
+    return named_dates
 
 
-def _reported_event_text(story: dict, story_day: date) -> str:
-    """The story's title, event and summary without its forward-looking sentences."""
+def _reported_event_text(story: dict, story_day: date, item_day: date) -> str:
+    """The story's title, event and summary without sentences previewing a development
+    that could have happened by ``item_day``.
+
+    A sentence with a future marker or a date after ``story_day`` is a preview,
+    unless it names a date after ``item_day``: a development scheduled after the
+    candidate's own date cannot be what the candidate reports, so the sentence
+    stays part of what the story reported (11-25/27 Agents: Google's Workspace
+    MCP mandate "from February 1, 2027" re-ran two days later from another outlet).
+    """
     sentences = re.split(r"(?<=[.!?])\s+", str(story.get("summary") or ""))
-    reported = [
-        sentence for sentence in sentences
-        if not _PREVIEW_MARKER.search(sentence) and not _mentions_later_date(sentence, story_day)
-    ]
+    reported = []
+    for sentence in sentences:
+        later = [named for named in _named_dates(sentence, story_day) if named > story_day]
+        if (all(named > item_day for named in later) if later
+                else not _PREVIEW_MARKER.search(sentence)):
+            reported.append(sentence)
     return " ".join([str(story.get("title") or ""), str(story.get("event") or ""), *reported])
 
 
@@ -1486,8 +1496,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     make a later development the same event (11-07 World dropped the 11-06
     newsroom bomb-threat wave against the 11-05 Guardian flight-threat live blog).
     Event terms never match a summary sentence that previews a later development
-    (a future marker or a date after the story's day): the story set that event
-    up, it did not report it.
+    (a future marker or a date after the story's day) unless every such date is
+    also after the candidate's: the story set that event up, it did not report it.
     """
     from news_publish import _same_event, _story_event_tokens
 
@@ -1503,7 +1513,7 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     if item_day > story_day and is_non_article_page(story.get("url", "")):
         return False
     if not _shares_distinctive_figures(story, item):
-        story_text = _reported_event_text(story, story_day)
+        story_text = _reported_event_text(story, story_day, item_day)
         if _restates_published_event(story, item, frequency, story_text):
             return True
         if not _same_event(story, item, frequency):
