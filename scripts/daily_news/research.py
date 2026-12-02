@@ -60,6 +60,16 @@ CROSS_DAY_EVENT_MIN_SHARED_FIGURES = 2
 # four days apart, from TechCrunch and then qz under different headlines).
 CROSS_DAY_EVENT_STRONG_COVERAGE = 0.6
 CROSS_DAY_EVENT_STRONG_MIN_RARE = 2
+# A re-report of a security incident matches within CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS
+# when both reports describe an incident (breach, hack, intrusion, ransomware,
+# cyberattack, compromise) and both headlines name the same corpus-rare entity,
+# even when its wording and event terms add new detail (11-26/28 AI & Tech: the
+# 1Password breach re-ran as "1Password says it was hacked but users' vaults are safe").
+_SECURITY_INCIDENT = re.compile(
+    r"\b(?:breach(?:es|ed)?|hack(?:s|ed|ers?)?|intrusions?|ransomware|cyber-?attacks?"
+    r"|compromised|broke\s+into|break-?ins?)\b",
+    re.IGNORECASE,
+)
 _DISTINCTIVE_FIGURE = re.compile(r"(?<![\d.])\d+\.\d+(?!\.?\d)")
 
 
@@ -154,6 +164,39 @@ def _restates_published_event(story: dict, item: dict, frequency: Any, story_tex
     counts, documents = frequency
     rare_limit = max(2, documents // 100)
     return sum(1 for token in covered if counts[token] <= rare_limit) >= CROSS_DAY_EVENT_STRONG_MIN_RARE
+
+
+def _same_security_incident(story: dict, item: dict, frequency: Any) -> bool:
+    """Both describe a security incident and both headlines name one rare entity.
+
+    Requires news_publish's minimum shared title/event wording, an incident word
+    (_SECURITY_INCIDENT) in each record's title or event, and a capitalized or
+    alphanumeric headline token (not itself an incident word) shared by both
+    titles and rare in the event corpus.
+    """
+    from news_publish import (EVENT_MIN_SHARED_TOKENS, EVENT_MIN_TOKEN_OVERLAP,
+                              _event_tokens, _story_event_tokens)
+
+    story_tokens = _story_event_tokens(story)
+    item_tokens = _story_event_tokens(item)
+    if not story_tokens or not item_tokens:
+        return False
+    shared = story_tokens & item_tokens
+    if (len(shared) < EVENT_MIN_SHARED_TOKENS
+            or len(shared) / min(len(story_tokens), len(item_tokens)) < EVENT_MIN_TOKEN_OVERLAP):
+        return False
+    for record in (story, item):
+        if not _SECURITY_INCIDENT.search(f"{record.get('title') or ''} {record.get('event') or ''}"):
+            return False
+
+    def entities(record: dict) -> set[str]:
+        names = {token for token in attention_match.entity_tokens(record.get("title"))
+                 if not _SECURITY_INCIDENT.fullmatch(token)}
+        return _event_tokens(" ".join(sorted(names)))
+
+    counts, documents = frequency
+    rare_limit = max(2, documents // 100)
+    return any(counts[token] <= rare_limit for token in entities(story) & entities(item))
 
 
 def refetch_article_date(url: str, title: str) -> str | None:
@@ -1489,7 +1532,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     story as published on its edition date.
     When news_publish._same_event fails only on its rare-headline-word gate, a
     candidate whose event terms all appear in the story and name a rare entity
-    outside its own headline still counts, within the same date gap.
+    outside its own headline still counts, within the same date gap, as does a
+    re-report of the same security incident (_same_security_incident).
     A story whose URL is a live blog or other multi-development page
     (contracts.is_non_article_page) matches a candidate dated after it only by
     shared URL key: wording shared with a continuing story's live page does not
@@ -1515,6 +1559,9 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     if not _shares_distinctive_figures(story, item):
         story_text = _reported_event_text(story, story_day, item_day)
         if _restates_published_event(story, item, frequency, story_text):
+            return True
+        if (_same_security_incident(story, item, frequency)
+                and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
             return True
         if not _same_event(story, item, frequency):
             if not _distinctive_event_terms_match(story, item, frequency, story_text):

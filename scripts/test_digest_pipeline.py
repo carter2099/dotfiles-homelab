@@ -882,6 +882,69 @@ def test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog() -> Non
         check(artifact["recent_coverage_rejected"] == [], artifact["recent_coverage_rejected"])
 
 
+def test_cross_day_wording_dedup_rejects_security_incident_rereport() -> None:
+    """A re-report of a published security incident is the same event within the gap.
+
+    Regression for 2026-11-26/28 AI & Tech: the 1Password breach (employee GitHub
+    account, customer names and emails taken, vaults safe) ran again two days later
+    as "1Password says it was hacked but users' vaults are safe" with a new detail.
+    """
+    from news_publish import _frequency_of
+
+    original = {
+        "title": "1Password said hackers broke into its internal systems, but customer "
+                 "passwords are safe",
+        "event": "1Password disclosed that an attacker used an employee's GitHub account to reach "
+                 "internal systems and download customer names and email addresses",
+        "summary": "1Password said an attacker used a compromised employee GitHub account to "
+                   "access internal systems and download customer names and email addresses. "
+                   "The company detected the intrusion on Nov. 19 and said customer vaults are safe.",
+        "url": "https://techcrunch.com/2026/11/25/1password-hackers-internal-systems",
+        "editorial_significance": "high", "date_published": "2026-11-25",
+    }
+    repeat = {
+        "title": "1Password says it was hacked but users' vaults are safe",
+        "event": "1Password confirmed hackers accessed its systems and stole customer contact details",
+        "event_terms": ["1Password", "contact details", "session token"],
+        "url": "https://www.engadget.com/cybersecurity/1password-says-it-was-hacked-but-users-vaults-are-safe",
+        "editorial_significance": "high", "date_published": "2026-11-27",
+    }
+    other_company = {
+        "title": "LastPass says hackers stole customer vault backups",
+        "event": "LastPass confirmed hackers accessed its systems and stole customer vault backups",
+        "url": "https://wire.example/article/lastpass-hackers-vault-backups",
+        "editorial_significance": "high", "date_published": "2026-11-27",
+    }
+    frequency = _frequency_of([{"fresh": [original, repeat]}])
+    with patch.object(research, "_same_security_incident", return_value=False):
+        check(not research._cross_day_same_event(original, repeat, frequency, date(2026, 11, 28)),
+              "fixture no longer exercises the security-incident match")
+    check(research._cross_day_same_event(original, repeat, frequency, date(2026, 11, 28)),
+          "1Password breach re-report was not matched to the published story")
+    late = {**repeat, "date_published": "2026-11-29"}
+    check(not research._cross_day_same_event(original, late, frequency, date(2026, 11, 30)),
+          "security-incident match ignored the cross-day date gap")
+    check(not research._same_security_incident(
+        original, other_company, _frequency_of([{"fresh": [original, other_company]}])),
+          "another company's breach matched the 1Password story")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-11-26"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['ai-tech']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [original],
+        }))
+        run_dir = root / catalog.TOPICS["ai-tech"]["category"] / "2026-11-28"
+        run_dir.mkdir(parents=True)
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(catalog.TOPICS["ai-tech"], [copy.deepcopy(repeat)], run_dir)
+        check(queue == [], f"1Password re-report reached the fetch queue: {queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["matched_story"]["url"] == original["url"], rejected)
+
+
 def test_cross_day_restatement_blocks_rerun_four_days_later() -> None:
     """A re-report restating a published event is rejected beyond the two-day gap.
 
@@ -4471,6 +4534,7 @@ def main() -> None:
         test_recent_publication_blocks_same_event_without_shared_keys,
         test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics,
         test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog,
+        test_cross_day_wording_dedup_rejects_security_incident_rereport,
         test_cross_day_restatement_blocks_rerun_four_days_later,
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,
