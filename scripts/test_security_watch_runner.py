@@ -648,6 +648,32 @@ class AssessmentWiringTests(_StoreCase):
         self.assertEqual(build.call_args.kwargs["not_affected"], [])
 
 
+class SelfcheckWiringTests(_StoreCase):
+    def _tick(self, steward_active):
+        from security_watch import scan, selfcheck
+        self.store.set_kv("last_scan", model.iso(NOW))
+        deps = dataclasses.replace(_fake_deps(), steward_active=lambda: steward_active,
+                                   health_probe=lambda url, host: 200)
+        with mock.patch.object(feeds, "poll_due", return_value=None), \
+                mock.patch.object(scan, "prioritize"), \
+                mock.patch.object(assessments, "load", return_value=[]), \
+                mock.patch.object(notify, "urgent_items", return_value=[]), \
+                mock.patch.object(notify, "send_urgent", return_value=False), \
+                mock.patch.object(report, "build_report", return_value={}), \
+                mock.patch.object(report, "write_report"), \
+                mock.patch.object(selfcheck, "run_checks") as run_checks:
+            summary = runner.run_tick(self.store, self.policy, {}, deps, act_enabled=False)
+        return summary, run_checks
+
+    def test_no_probes_while_the_steward_runs_its_maintenance(self):
+        summary, run_checks = self._tick(steward_active=True)
+        run_checks.assert_not_called()
+        self.assertEqual(summary["phases"]["selfcheck"], "skipped: steward run active; keeping the last results")
+        summary, run_checks = self._tick(steward_active=False)
+        run_checks.assert_called_once()
+        self.assertEqual(summary["phases"]["selfcheck"], "ok")
+
+
 class FakeMultiTick:
     """Pending after apply; done (no rescan) after ``steps`` advance() calls."""
     id = "steward-freshrss"

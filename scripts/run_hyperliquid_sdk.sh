@@ -15,11 +15,16 @@
 #   5  the run moved HEAD but HEAD is not on origin/dev (unpushed commit), or
 #      origin/dev could not be fetched to prove it
 #   6  the clone gate failed: a fresh clone of origin/dev is red under
-#      `RBENV_VERSION=3.4.11 BUNDLE_FROZEN=true bundle exec rake` (no key)
+#      `RBENV_VERSION=<its .ruby-version> BUNDLE_FROZEN=true bundle exec rake` (no key)
 #   other  omp's own non-zero exit status (pipefail)
 # Post-conditions 4-6 run outside the model and have no skip switch; the
 # offline verifier (verify-hyperliquid-guard.sh) exercises them against a
 # throwaway HOME whose ~/dev/hyperliquid is a fixture repo with a local origin.
+#
+# Same-day retry: when the agent could not gate its scope because testnet was
+# unavailable (it writes a reason to ~/agent-state/hyperliquid-retry-request),
+# a run that passes every post-condition schedules ONE more run
+# ${HYPERLIQUID_RETRY_DELAY:-6h} later via systemd-run (at most once per UTC day).
 
 set -euo pipefail
 
@@ -40,8 +45,12 @@ fi
 RUN_LOG="$(mktemp /tmp/hyperliquid-sdk-run.XXXXXX.log)"
 DEPENDABOT_MANIFEST="$(mktemp /tmp/hyperliquid-dependabot-intake.XXXXXX.json)"
 export HYPERLIQUID_DEPENDABOT_MANIFEST="$DEPENDABOT_MANIFEST"
+UPSTREAM_MANIFEST="$(mktemp /tmp/hyperliquid-upstream-intake.XXXXXX.json)"
+export HYPERLIQUID_UPSTREAM_MANIFEST="$UPSTREAM_MANIFEST"
 OMP_PATH="${OMP_PATH:-omp}"
 STATE_FILE="$HOME/agent-state/hyperliquid-sdk.md"
+RETRY_REQUEST="$HOME/agent-state/hyperliquid-retry-request"
+RETRY_STAMP="$HOME/.local/state/hyperliquid-sdk/retry-scheduled"
 REPO="$HOME/dev/hyperliquid"
 CLONE_DIR=""
 
@@ -64,7 +73,8 @@ state_run_marker() {
 
 # Temp files are removed on every exit; failure alerts come from OnFailure=.
 on_exit() { # shellcheck disable=SC2329
-    rm -f "$RUN_LOG" "$DEPENDABOT_MANIFEST"
+    rm -f "$RUN_LOG" "$DEPENDABOT_MANIFEST" "$UPSTREAM_MANIFEST"
+    rm -rf -- "$UPSTREAM_MANIFEST.pages"
     if [ -n "$CLONE_DIR" ]; then rm -rf -- "$CLONE_DIR"; fi
 }
 
@@ -105,6 +115,19 @@ echo "ok: omp at $(command -v "$OMP_PATH"), bun at $(command -v bun), $REPO at $
 python3 "$HOME/scripts/hyperliquid_dependabot_intake.py" \
     --output "$DEPENDABOT_MANIFEST" \
     2>&1 | tee -a "$RUN_LOG"
+
+# Upstream changes outside the repo, also computed outside the model: gem
+# advisories in Gemfile.lock (bundler-audit) and changed Hyperliquid API docs
+# pages. Fail-soft: the helper records section errors itself, and a crash only
+# costs this run those signals.
+if ! python3 "$HOME/scripts/hyperliquid_upstream_intake.py" \
+    --repo "$REPO" --output "$UPSTREAM_MANIFEST" 2>&1 | tee -a "$RUN_LOG"; then
+    log_line "WARN: upstream intake crashed; the run continues without gem-audit/docs signals"
+    printf '{"schema": 1, "error": "upstream intake crashed; see the journal"}\n' > "$UPSTREAM_MANIFEST"
+fi
+
+# A retry request is only ever this run's: a stale one must not schedule a retry.
+rm -f "$RETRY_REQUEST"
 
 PROMPT='/hyperliquid-run'
 MARKER_BEFORE="$(state_run_marker)"
@@ -175,12 +198,36 @@ if ! git clone --quiet --branch dev "$origin_url" "$CLONE_DIR/hyperliquid"; then
     fail_with 6 "FATAL: clone gate could not clone origin/dev from $origin_url"
 fi
 gate_sha="$(git -C "$CLONE_DIR/hyperliquid" rev-parse --verify HEAD)"
-log_line "clone gate: origin/dev ${gate_sha:0:12} in $CLONE_DIR/hyperliquid"
+# The pushed tree names its own Ruby: a .ruby-version bump is one in-repo change.
+gate_ruby="$(tr -d '[:space:]' < "$CLONE_DIR/hyperliquid/.ruby-version" 2>/dev/null || true)"
+if ! [[ "$gate_ruby" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    fail_with 6 "FATAL: clone gate: origin/dev ${gate_sha:0:12} has no usable .ruby-version (got '${gate_ruby}')"
+fi
+log_line "clone gate: origin/dev ${gate_sha:0:12} in $CLONE_DIR/hyperliquid (Ruby $gate_ruby)"
 if ! (
     cd "$CLONE_DIR/hyperliquid" \
         && env -u HYPERLIQUID_PRIVATE_KEY -u BUNDLE_GEMFILE -u RUBYOPT \
-            RBENV_VERSION=3.4.11 BUNDLE_FROZEN=true bundle exec rake
+            RBENV_VERSION="$gate_ruby" BUNDLE_FROZEN=true bundle exec rake
 ); then
-    fail_with 6 "FATAL: clone gate red: RBENV_VERSION=3.4.11 BUNDLE_FROZEN=true bundle exec rake failed on a fresh clone of origin/dev ${gate_sha:0:12}"
+    fail_with 6 "FATAL: clone gate red: RBENV_VERSION=$gate_ruby BUNDLE_FROZEN=true bundle exec rake failed on a fresh clone of origin/dev ${gate_sha:0:12} (if Ruby $gate_ruby is missing: rbenv install $gate_ruby)"
 fi
 log_line "ok: clone gate green on origin/dev ${gate_sha:0:12}"
+
+# Same-day retry after a testnet outage (see the header). Never fatal.
+if [ -f "$RETRY_REQUEST" ]; then
+    reason="$(head -c 300 "$RETRY_REQUEST" | tr '\n' ' ')"
+    rm -f "$RETRY_REQUEST"
+    today="$(date -u +%F)"
+    if [ "$(cat "$RETRY_STAMP" 2>/dev/null || true)" = "$today" ]; then
+        log_line "retry requested ($reason) but one was already scheduled today; next run is the timer's"
+    elif systemd-run --user --collect --on-active="${HYPERLIQUID_RETRY_DELAY:-6h}" \
+        --unit="hyperliquid-sdk-retry-${today//-/}" \
+        --description="Same-day retry of hyperliquid-sdk.service after a testnet outage" \
+        systemctl --user start hyperliquid-sdk.service; then
+        mkdir -p "$(dirname "$RETRY_STAMP")"
+        printf '%s\n' "$today" > "$RETRY_STAMP"
+        log_line "retry scheduled in ${HYPERLIQUID_RETRY_DELAY:-6h}: $reason"
+    else
+        log_line "WARN: retry requested ($reason) but systemd-run failed; next run is the timer's"
+    fi
+fi

@@ -88,6 +88,11 @@ run_behavior_check() {
   HYPERLIQUID_GUARD_PATH="$GUARD_PATH" "$BUN" run "$TEST_PATH"
 }
 
+# The upstream intake (gem audit + API docs diff) the wrapper runs before omp.
+run_upstream_intake_tests() {
+  python3 -m unittest discover -s "$SCRIPT_DIR" -p 'test_hyperliquid_upstream_intake.py'
+}
+
 run_artifact_check() {
   local artifact artifact_check_dir
   artifact="$WORKDIR/omp-dependabot-guard.js"
@@ -105,8 +110,10 @@ run_artifact_check() {
 # After the state check it must also fail on a dirty checkout (exit 4), on a
 # commit that is not on origin/dev (exit 5), and when a fresh clone of
 # origin/dev is red (exit 6); the clone gate must run `bundle exec rake` with
-# RBENV_VERSION=3.4.11 and BUNDLE_FROZEN=true, without the private key, inside
-# a clone of the pushed tip rather than the checkout.
+# RBENV_VERSION from the clone's .ruby-version and BUNDLE_FROZEN=true, without
+# the private key, inside a clone of the pushed tip rather than the checkout.
+# A retry request from the agent schedules exactly one systemd-run per UTC day,
+# and a request left over from an earlier run schedules nothing.
 # The wrapper never emails a failure itself: the unit's OnFailure= does, so no
 # case may reach the mailer stub. Runs against a throwaway HOME (whose
 # ~/dev/hyperliquid is a fixture repo with a local bare origin), lock, omp
@@ -137,6 +144,20 @@ run_wrapper_postcondition_check() {
   cat > "$fixture_home/scripts/hyperliquid_dependabot_intake.py" <<'PY'
 print("intake fixture: no open Dependabot PRs")
 PY
+  cat > "$fixture_home/scripts/hyperliquid_upstream_intake.py" <<'PY'
+import sys
+
+out = sys.argv[sys.argv.index("--output") + 1]
+with open(out, "w", encoding="utf-8") as manifest:
+    manifest.write('{"schema": 1, "gem_audit": {"status": "ok", "advisories": []}, '
+                   '"docs": {"status": "error", "error": "fixture"}}\n')
+print("upstream intake fixture")
+PY
+  cat > "$fixture_bin/systemd-run" <<'BASH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$HOME/systemd-run.log"
+BASH
+  chmod 0755 "$fixture_bin/systemd-run"
   cat > "$fixture_home/scripts/send_digest.py" <<'PY'
 import os
 import sys
@@ -199,6 +220,13 @@ case "${WRAPPER_FIXTURE_MODE:?}" in
     commit_file RED_GATE "the bundle stub fails when the clone contains this"
     git -C "$repo" push -q origin dev
     ;;
+  retry-requested|retry-requested-again)
+    advance_state "Dependabot batch: testnet unavailable"
+    printf 'testnet /info 502 for 15 min\n' > "$HOME/agent-state/hyperliquid-retry-request"
+    ;;
+  stale-retry-request)
+    advance_state "No-op run"
+    ;;
   *)
     exit 64
     ;;
@@ -222,7 +250,8 @@ BASH
   chmod 0755 "$fixture_bin/bundle"
 
   for case_name in early-exit noop-run last-updated-only pushed-commit \
-    pushed-then-origin-advanced dirty-tree unpushed-commit red-clone-gate; do
+    pushed-then-origin-advanced dirty-tree unpushed-commit red-clone-gate \
+    retry-requested retry-requested-again stale-retry-request; do
     cat > "$fixture_home/agent-state/hyperliquid-sdk.md" <<'MD'
 # Hyperliquid Ruby SDK — Agent State
 
@@ -245,11 +274,15 @@ MD
     fixture_git init -q --bare --initial-branch=dev "$fixture_origin"
     fixture_git init -q --initial-branch=dev "$fixture_home/dev/hyperliquid"
     printf 'fixture\n' > "$fixture_home/dev/hyperliquid/README.md"
-    fixture_git -C "$fixture_home/dev/hyperliquid" add README.md
+    printf '3.4.13\n' > "$fixture_home/dev/hyperliquid/.ruby-version"
+    fixture_git -C "$fixture_home/dev/hyperliquid" add README.md .ruby-version
     fixture_git -C "$fixture_home/dev/hyperliquid" commit -q -m "fixture: base"
     fixture_git -C "$fixture_home/dev/hyperliquid" remote add origin "$fixture_origin"
     fixture_git -C "$fixture_home/dev/hyperliquid" push -q -u origin dev
     rm -f -- "$fixture_home/emails.log" "$bundle_log"
+    if [[ "$case_name" == stale-retry-request ]]; then
+      printf 'left over from an earlier run\n' > "$fixture_home/agent-state/hyperliquid-retry-request"
+    fi
     rc=0
     output="$(
       HOME="$fixture_home" \
@@ -268,6 +301,8 @@ MD
       dirty-tree) expected_rc=4 expected_msg="FATAL: *is dirty after the run:*scratch.rb" ;;
       unpushed-commit) expected_rc=5 expected_msg="FATAL: HEAD * is not on origin/dev*unpushed commit" ;;
       red-clone-gate) expected_rc=6 expected_msg="FATAL: clone gate red:" ;;
+      retry-requested) expected_rc=0 expected_msg="retry scheduled in 6h: testnet /info 502 for 15 min" ;;
+      retry-requested-again) expected_rc=0 expected_msg="one was already scheduled today" ;;
       *) expected_rc=0 expected_msg="ok: clone gate green on origin/dev" ;;
     esac
     if (( rc != expected_rc )); then
@@ -287,7 +322,7 @@ MD
       origin_tip="$(fixture_git --git-dir="$fixture_origin" rev-parse dev)"
       if [[ ! -f "$bundle_log" ]] \
         || ! grep -qx 'args=exec rake' "$bundle_log" \
-        || ! grep -qx 'env=RBENV_VERSION:3.4.11 BUNDLE_FROZEN:true signing_key:' "$bundle_log" \
+        || ! grep -qx 'env=RBENV_VERSION:3.4.13 BUNDLE_FROZEN:true signing_key:' "$bundle_log" \
         || ! grep -qx "sha=$origin_tip" "$bundle_log" \
         || grep -q "^cwd=$fixture_home/dev/hyperliquid" "$bundle_log"; then
         printf 'FATAL: wrapper %s clone gate did not run rake on a fresh key-less clone of origin/dev %s:\n%s\n' \
@@ -304,6 +339,14 @@ MD
     fi
     printf 'wrapper post-condition %s: exit %s as expected\n' "$case_name" "$rc"
   done
+  # Exactly one retry was scheduled: by retry-requested, never by another case.
+  if [[ "$(grep -c -- '--on-active=6h' "$fixture_home/systemd-run.log" 2>/dev/null)" != 1 ]] \
+    || ! grep -q -- 'systemctl --user start hyperliquid-sdk.service' "$fixture_home/systemd-run.log"; then
+    printf 'FATAL: expected exactly one scheduled retry, systemd-run log:\n%s\n' \
+      "$(cat "$fixture_home/systemd-run.log" 2>/dev/null || echo '(never called)')" >&2
+    return 1
+  fi
+  printf 'wrapper retry scheduling: one systemd-run for the day as expected\n'
 }
 
 require_tool "$BUN"
@@ -311,6 +354,7 @@ require_tool "$SHELLCHECK"
 run_shellcheck
 run_bun_syntax_checks
 run_behavior_check
+run_upstream_intake_tests
 run_wrapper_postcondition_check
 if [[ "$MODE" == full ]]; then
   run_artifact_check

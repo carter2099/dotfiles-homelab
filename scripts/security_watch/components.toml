@@ -91,6 +91,8 @@ python = ["python3"]
 description = "Open WebUI chat frontend (upstream image, Python)"
 untrusted_input = "Behind Cloudflare Access and its own login; model tools fetch arbitrary web pages; user file uploads; SearXNG results"
 reach_container_paths = ["/app/backend/open_webui"]
+[component.runtime_waivers]
+python = "CPython 3.12 is built into the upstream open-webui image; steward P1 installs each new stable release nightly (Carter, 2026-12-03)"
 
 [[component]]
 id = "searxng"
@@ -105,6 +107,8 @@ health = ["http://127.0.0.1:8080/search?q=healthcheck&format=json"]
 python = ["/usr/local/searxng/.venv/bin/python"]
 description = "SearXNG metasearch backend (upstream image, Void Linux, Python venv)"
 untrusted_input = "Parses responses from public search engines; loopback-only listener used by Open WebUI and omp"
+[component.runtime_waivers]
+python = "Void Linux python3 in the upstream searxng image (no OSV ecosystem for Void); steward P1 moves to each soaked upstream release (Carter, 2026-12-03)"
 
 [[component]]
 id = "blog"

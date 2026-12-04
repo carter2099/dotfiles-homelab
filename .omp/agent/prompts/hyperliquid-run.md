@@ -7,7 +7,11 @@ description: Autonomous scheduled maintenance for the Hyperliquid Ruby SDK — r
 Repo: `~/dev/hyperliquid` (dev branch)
 State file: `~/agent-state/hyperliquid-sdk.md`
 Private key: `~/.config/hyperliquid-agent/env`
-Ruby: always use `RBENV_VERSION=3.4.11`
+Ruby: the repo's own `.ruby-version`. Every Ruby command below runs with
+`RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)"`, and the wrapper's
+clone gate reads the same file, so a Ruby patch bump is a change to
+`.ruby-version` alone (install the new version first with `rbenv install -s <version>`).
+Upstream intake: `$HYPERLIQUID_UPSTREAM_MANIFEST` (gem advisories and API docs changes, Step 3b)
 
 ## Step 1: Read state
 
@@ -28,7 +32,8 @@ cd ~/dev/hyperliquid
 git status --short
 git checkout dev
 git pull --ff-only origin dev
-RBENV_VERSION=3.4.11 bundle install --quiet
+rbenv install -s "$(cat .ruby-version)"   # no-op when installed; a fresh build takes ~5 min
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle install --quiet
 git status --short
 ```
 
@@ -42,7 +47,7 @@ Then run the baseline gate on the untouched tip (every run, no-op included):
 ```bash
 cd ~/dev/hyperliquid
 git rev-parse --short HEAD
-RBENV_VERSION=3.4.11 bundle exec rake
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake
 ```
 
 Copy the rspec summary line (`N examples, 0 failures`) and RuboCop's result
@@ -91,9 +96,31 @@ Reconcile the manifest with `## DevOps / Repo Hygiene` in the state file:
 6. Record the current manifest digest and reconciliation outcome in the run
    history/email.
 
-The intake only feeds the queue. Whether empty or non-empty, continue to the
-normal upstream scan in Step 4 and then choose work through the ordinary scope
-selection in Step 5.
+The intake only feeds the queue. Whether empty or non-empty, continue to Step
+3b and the normal upstream scan in Step 4, then choose work through the
+ordinary scope selection in Step 5.
+
+## Step 3b: Reconcile the upstream intake into the queue
+
+Read the JSON file at `$HYPERLIQUID_UPSTREAM_MANIFEST`, written by the wrapper
+before this session (no model involved). A section whose `status` is `error`,
+or a manifest with only an `error` key, is recorded in the Run History row and
+the email as `upstream intake <section> unavailable: <error>` and otherwise
+ignored; it never blocks the run.
+
+- `gem_audit.advisories`: bundler-audit (ruby-advisory-db) findings for the
+  gems locked in `Gemfile.lock`. Dependabot does not raise most of them (httpx
+  CVE-2026-129784 sat in the lockfile unseen). For each advisory without an
+  active entry (match gem + `id`), append to `### Bug Fixes` in Known Gaps:
+  - 🔧 gem advisory — <gem> <version> <id> (<criticality>), patched `<patched_versions>`; first seen YYYY-MM-DD
+  Mark an open entry whose advisory is no longer reported
+  `✅ no longer reported by bundle-audit (<date>)`. Unlike Dependabot entries,
+  a newly queued advisory is selectable in the run that found it.
+- `docs`: the Hyperliquid API docs pages (GitBook `for-developers/api/*.md`,
+  listed in `llms.txt`) compared with the snapshot you accepted last. `added`
+  lists new pages (every page when `baseline_present` is false), `changed`
+  lists pages with a unified diff at `diff_path`, and `removed` lists pages
+  gone from the index. Step 4 reviews exactly these.
 
 ## Step 4: Scan upstream references (skip if SHA unchanged)
 
@@ -127,23 +154,41 @@ Compare to the SHAs in the state file. For any source whose SHA has changed (or 
   ```
   Compare the resulting method names against the Ruby SDK. For any gap you plan to implement, fetch the specific `.ts` file to understand parameters and return type.
 
-- **HL API docs**: WebFetch the Hyperliquid GitBook docs for new endpoint types, new action types, new subscription channels.
+- **HL API docs** (from the Step 3b manifest, not a free-form crawl): read
+  each `changed` page's diff at `diff_path` and each `added` page in full
+  (`curl -fsS <url>`). Look for new or changed info request types, exchange
+  actions, WebSocket channels, fields, response shapes, and validation rules,
+  and compare them with the Ruby SDK (`lib/hyperliquid/`, `docs/API.md`). A
+  changed shape or rule for something the SDK already implements is a 🔧 bug
+  (SDK and/or integration script); new surface is a gap per the rules below.
+  Once every listed page has been reviewed and the queue updated, accept the
+  snapshot so the next run diffs against it:
+  ```bash
+  python3 ~/scripts/hyperliquid_upstream_intake.py --accept-docs "$HYPERLIQUID_UPSTREAM_MANIFEST"
+  ```
+  Never accept without reviewing every listed page (an unaccepted change is
+  listed again next run). Nothing listed means nothing to accept.
 
 For each gap found:
 - If already in the state file, skip.
 - If it's a new method/endpoint that fits the existing architecture (no new classes, no new deps), add it to Known Gaps as 🟡 queued.
 - If it requires architectural changes (new signing scheme, new transport, new major dependency), add it as 🔴 needs_approval with a one-paragraph description of what's needed and why. Do NOT implement it — flag it and move on.
 
-Update the upstream SHA and scan date in the state file for any source actually scanned.
+Update the upstream SHA and scan date in the state file for any source actually
+scanned; for the docs row, record the accepted date and the added/changed/removed
+page names.
 
 ## Step 5: Define scope for this run
 
 Select work from the state file after both queue-producing passes (Dependabot
 reconciliation and upstream scanning):
-- **Priority order:** repairing a red Step 2 baseline (exclusive) → 🔧 bugs
-  that name no Plan Queue row → eligible Dependabot entries → the next Plan
-  Queue row → oldest 🟡 work across Known Gaps and DevOps / Repo Hygiene that
-  no Plan Queue row covers → housekeeping.
+- **Priority order:** repairing a red Step 2 baseline (exclusive) → 🔧 gem
+  advisories from Step 3b → other 🔧 bugs that name no Plan Queue row →
+  eligible Dependabot entries → the next Plan Queue row → oldest 🟡 work across
+  Known Gaps and DevOps / Repo Hygiene that no Plan Queue row covers →
+  housekeeping.
+- Selected 🔧 gem advisories form a dependency-only run: all open ones, and
+  nothing else joins them (Step 6 "Gem advisory scope").
 - 🔧/`📝 bug` entries that name a Plan Queue row (W1, O-A, IT-A, D2) or the
   release flow are fixed by that row or by the release; never select them
   separately. 📝 entries are only ever implemented through their Plan Queue row.
@@ -190,7 +235,7 @@ For each selected API gap:
    `CHANGELOG.md`.
 5. Run the new spec file and the docs gate before moving on:
    ```bash
-   cd ~/dev/hyperliquid && RBENV_VERSION=3.4.11 bundle exec rspec spec/path/to/new_spec.rb spec/docs_coverage_spec.rb
+   cd ~/dev/hyperliquid && RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rspec spec/path/to/new_spec.rb spec/docs_coverage_spec.rb
    ```
 6. Mark the gap 🔵 in_progress in the state file, then ✅ done once the tests pass.
 
@@ -203,7 +248,7 @@ docs, integration script, commit message, state-file updates); where the plan
 file is more specific than this prompt, the plan file wins. API rows also follow
 items 1–6 above. For a docs-only row (D1/D2), change only `docs/`, `README.md`,
 `CLAUDE.md`, `example.rb`, `spec/docs_coverage_spec.rb`, and comment lines
-under `lib/`, and run `RBENV_VERSION=3.4.11 bundle exec rspec spec/docs_coverage_spec.rb`
+under `lib/`, and run `RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rspec spec/docs_coverage_spec.rb`
 before Step 7.
 
 ### Dependabot scope
@@ -231,9 +276,9 @@ For selected `bundler` entries:
    ```bash
    cd ~/dev/hyperliquid
    cp Gemfile.lock .dependabot.Gemfile.lock
-   RBENV_VERSION=3.4.11 BUNDLE_GEMFILE=.dependabot.Gemfile bundle lock --update <all-selected-bundler-dependencies> --conservative
+   RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" BUNDLE_GEMFILE=.dependabot.Gemfile bundle lock --update <all-selected-bundler-dependencies> --conservative
    cp .dependabot.Gemfile.lock Gemfile.lock
-   RBENV_VERSION=3.4.11 bundle install
+   RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle install
    rm .dependabot.Gemfile .dependabot.Gemfile.lock
    ```
    The normal `bundle install` restores the real Gemfile requirements in the
@@ -257,7 +302,7 @@ downgraded. If no such line exists, the entry fails: take the failure path below
 When the batch changed any parity pin, this gate must also pass before Step 7:
 ```bash
 cd ~/dev/hyperliquid
-RBENV_VERSION=3.4.11 bundle exec rake parity:check
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake parity:check
 ```
 It rebuilds the parity venv from the pins and diffs freshly regenerated
 fixtures against `spec/fixtures/parity`; any failure or diff takes the failure
@@ -269,11 +314,36 @@ only tracked paths changed by this dependency attempt to `HEAD`, remove
 entries to 🟡 with the failure note, and skip to Step 11. Do not commit, push, or
 close any PR.
 
+### Gem advisory scope
+
+Process every selected 🔧 gem advisory; mark them 🔵 while working. For each,
+lock the smallest patched release the existing constraints allow, with no
+Gemfile or gemspec change:
+
+```bash
+cd ~/dev/hyperliquid
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle lock --update <gem> --conservative --patch --strict
+```
+
+Use `--minor` instead of `--patch` when no patched version exists in the locked
+minor line. A transitive gem updates the same way; if its parent's constraint
+blocks the patched version, update the parent too (`--update <parent> <gem>`).
+Then run `RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle install`
+and confirm in `Gemfile.lock` that the locked version satisfies every
+`patched_versions` requirement (the next run's intake re-audits it).
+
+An advisory whose fix needs a new major version of any gem, or a Gemfile or
+gemspec change, is not applied: mark it 🔴 needs_approval with the exact
+blocker. Applied advisories go through Steps 7–8 as a dependency run; on any
+failure restore `Gemfile.lock` to `HEAD`, leave the entries 🔧 with the failure
+note, and skip to Step 11. When no advisory could be applied, nothing changed:
+continue with the next scope in the Step 5 priority order.
+
 ## Step 7: Run full test suite
 
 ```bash
 cd ~/dev/hyperliquid
-RBENV_VERSION=3.4.11 bundle exec rake
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake
 ```
 
 `rake` (specs, RuboCop, and `rubocop:scripts`) must be green: `0 failures` and
@@ -288,7 +358,7 @@ First decide whether the change is docs-only (mechanically, never by eye):
 
 ```bash
 cd ~/dev/hyperliquid
-RBENV_VERSION=3.4.11 bundle exec rake verify:docs_only
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake verify:docs_only
 ```
 
 Exit 0 (it prints `DOCS_ONLY=yes`): skip integration and record that exact
@@ -298,7 +368,7 @@ other result (`DOCS_ONLY=no path=…`, or an error) means run integration:
 ```bash
 cd ~/dev/hyperliquid
 source ~/.config/hyperliquid-agent/env
-HYPERLIQUID_PRIVATE_KEY=$HYPERLIQUID_PRIVATE_KEY RBENV_VERSION=3.4.11 bundle exec rake integration
+HYPERLIQUID_PRIVATE_KEY=$HYPERLIQUID_PRIVATE_KEY RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake integration
 ```
 
 The runner's final line, `INTEGRATION GATE: PASS|FAIL total=N pass=a
@@ -312,13 +382,36 @@ final line, or `rake integration` exiting 2 (key not loaded), is a failed gate.
   TIMEOUT, or NOT_RUN blocks the commit. There is no waiver list: a name match
   against an old state-file note proves nothing. Read the failing script's
   output and fix the cause (a wallet precondition is fixed with
-  `HYPERLIQUID_PRIVATE_KEY=$HYPERLIQUID_PRIVATE_KEY RBENV_VERSION=3.4.11 bundle exec ruby scripts/testnet_wallet_check.rb --fix`,
+  `HYPERLIQUID_PRIVATE_KEY=$HYPERLIQUID_PRIVATE_KEY RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec ruby scripts/testnet_wallet_check.rb --fix`,
   then rerun; exit 2 means underfunded — report it, do not commit).
   - API-gap or Plan Queue row run: the failure is a regression this run must
     fix before committing (then rerun `rake` and `rake integration`); if it
     cannot, it does not commit — restore as in Step 7 and skip to Step 11.
   - Dependency run: perform the Step 6 dependency cleanup, return the selected
     entries to 🟡 with the failing script names, and skip to Step 11.
+  - Gem-advisory run: as a dependency run, but the entries stay 🔧.
+- **Upstream trouble is not your change.** Before taking a failure path above,
+  decide from evidence whether testnet itself caused the failure:
+  - **Testnet unavailable** (HTTP 5xx or timeouts on `/info`/`/exchange`, a
+    NOT_RUN wallet pre-flight that cannot reach the API): probe
+    `curl -s -o /dev/null -w '%{http_code}\n' -m 20 https://api.hyperliquid-testnet.xyz/info -H 'Content-Type: application/json' -d '{"type":"meta"}'`
+    at most 3 times, 5 minutes apart, and rerun `rake integration` once it
+    answers 200. Testnet still down after the third probe, or orders refused
+    by a temporary network restriction (e.g. "Only post-only orders allowed
+    immediately after network upgrade"), is an outage: change no test, take
+    the failure path with the note `testnet unavailable: <evidence>`, and
+    request the wrapper's one same-day retry:
+    `printf '%s\n' '<one-line evidence>' > ~/agent-state/hyperliquid-retry-request`.
+  - **Upstream behaviour changed** (a script fails because the API now
+    answers differently, and direct API probes that do not involve this run's
+    change prove it, e.g. testnet vs mainnet or a known-good input): fix the
+    integration script and its docs to accept the new observed behaviour while
+    keeping every other assertion, in its own commit
+    `test(integration): <script> accepts <new behaviour>` with the probe
+    evidence in the body, made before the scope's commit. Rerun `rake` and
+    `rake integration`, then continue the selected scope. If the SDK itself
+    must change, record a 🔧 bug and take the failure path instead. Never
+    loosen an assertion that your own change trips.
 - INCONCLUSIVE, SKIPPED, and GUARDED never block, but list every such script
   by name with its status (from `tmp/integration-summary.json`) in the email
   and the Run History row.
@@ -374,12 +467,16 @@ git commit -m "chore(deps): apply Dependabot batch
 Co-Authored-By: hyperliquid-run agent <noreply@carter2099.com>"
 ```
 
+For a gem-advisory run, stage `Gemfile.lock` only and commit
+`fix(deps): <gem> <old> → <new> (<advisory ids>)` (one line per gem in the body
+when several), ending with the same `Co-Authored-By:` line.
+
 **Push protocol** (every commit, every scope):
 
 ```bash
 cd ~/dev/hyperliquid
 git status --porcelain                         # must print nothing
-RBENV_VERSION=3.4.11 bundle exec rake verify   # rake, then rake again in a clean clone of the commit with BUNDLE_FROZEN=true
+RBENV_VERSION="$(cat ~/dev/hyperliquid/.ruby-version)" bundle exec rake verify   # rake, then rake again in a clean clone of the commit with BUNDLE_FROZEN=true
 git push origin dev
 git rev-parse HEAD @{upstream}                 # the two SHAs must be identical
 ```
@@ -435,6 +532,13 @@ Edit `~/agent-state/hyperliquid-sdk.md`:
   entries, selected PR numbers, resolved versions, and close outcomes.
 - Preserve every unselected eligible and newly discovered Dependabot entry as
   🟡 queued for a later scheduled run.
+- Record the Step 3b outcome: gem advisories queued/closed, docs pages
+  added/changed/removed and whether the snapshot was accepted, and any
+  `upstream intake … unavailable` line.
+- If you wrote `~/agent-state/hyperliquid-retry-request`, say so in the Run
+  History row and the email ("same-day retry requested"); the wrapper
+  schedules at most one retry a day, 6 h later, and only when every
+  post-condition holds.
 - Append a row to the Run History table. Its outcome cell carries the Step 2
   `baseline <sha>: …` line, the pushed SHA (or "no commit"), the rspec summary
   line, and the `INTEGRATION GATE:` line (or `skipped: DOCS_ONLY=yes`) copied

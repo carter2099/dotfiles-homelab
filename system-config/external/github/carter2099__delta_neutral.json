@@ -44,6 +44,7 @@
     "invalid",
     "question",
     "ruby",
+    "security-watch",
     "wontfix"
   ],
   "repo": "carter2099/delta_neutral",

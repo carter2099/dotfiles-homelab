@@ -393,6 +393,10 @@ def run_tick(store, policy: config.Policy, specs: dict[str, config.ComponentSpec
     # self-checks of the machinery itself (hourly; report.json -> steward email)
     if deps.health_probe is None:
         phases.skip("selfcheck", "not wired")
+    elif deps.steward_active():
+        # The steward stops and redeploys services during its run (dependabot-webhook is down for
+        # ~12 min): probing then put its own maintenance in the 2026-12-03 email as a failure.
+        phases.skip("selfcheck", "steward run active; keeping the last results")
     elif over_budget():
         phases.skip("selfcheck", "tick budget exhausted")
     else:

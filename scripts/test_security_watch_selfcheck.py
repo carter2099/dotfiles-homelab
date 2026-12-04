@@ -84,7 +84,9 @@ class CoverageGapTests(unittest.TestCase):
     def test_source_built_interpreter_without_advisory_source_is_a_gap(self):
         python = {"name": "python3", "path": "/usr/local/bin/python3", "resolved": "/usr/local/bin/python3.12",
                   "owner": ""}
-        [gap] = self.gaps([inv("open-webui", [python])])
+        unwaived = SPECS["open-webui"].__class__(**{**SPECS["open-webui"].__dict__, "extra": {
+            k: v for k, v in SPECS["open-webui"].extra.items() if k != "runtime_waivers"}})
+        [gap] = self.gaps([inv("open-webui", [python])], {**SPECS, "open-webui": unwaived})
         self.assertEqual((gap["component"], gap["runtime"], gap["path"]),
                          ("open-webui", "python", "/usr/local/bin/python3.12"))
         self.assertIn("runtime_waivers", gap["detail"])
@@ -93,10 +95,9 @@ class CoverageGapTests(unittest.TestCase):
         ruby = {"name": "ruby", "path": "/usr/local/bin/ruby", "resolved": "/usr/local/bin/ruby", "owner": ""}
         php = {"name": "php", "path": "/usr/bin/php", "resolved": "/usr/bin/php8.4", "owner": "php8.4-cli"}
         python = {"name": "python3", "path": "/usr/local/bin/python3", "resolved": "/usr/local/bin/python3", "owner": ""}
-        waived = SPECS["open-webui"].__class__(**{**SPECS["open-webui"].__dict__, "extra": {
-            **SPECS["open-webui"].extra, "runtime_waivers": {"python": "upstream image owns CPython"}}})
-        specs = {**SPECS, "open-webui": waived}
-        self.assertEqual(self.gaps([inv("blog", [ruby]), inv("freshrss", [php]), inv("open-webui", [python])], specs), [])
+        # open-webui and searxng carry runtime_waivers for their Python since 2026-12-03 (Carter).
+        self.assertEqual(self.gaps([inv("blog", [ruby]), inv("freshrss", [php]), inv("open-webui", [python]),
+                                    inv("searxng", [python])]), [])
 
     def test_declared_runtime_without_feed_and_scan_errors_are_reported(self):
         no_feed = SPECS["blog"].__class__(**{**SPECS["blog"].__dict__, "extra": {

@@ -11,7 +11,9 @@ OnFailure=notify-failure@%n.service
 Type=oneshot
 Environment=PATH=%h/.local/bin:%h/.bun/bin:/usr/bin:/bin
 ExecStart=/home/carter/scripts/run_hyperliquid_sdk.sh
-TimeoutStartSec=3600
+# 90 min: run #94 used 49 min with a 28-min testnet outage; Ruby builds (~5 min),
+# a full API docs review and the bounded testnet probes need headroom.
+TimeoutStartSec=5400
 Restart=on-failure
 RestartSec=5min
 # Wrapper post-conditions (dirty checkout 4, HEAD not on origin/dev 5, red
