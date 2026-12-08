@@ -15,10 +15,11 @@ SPECS = {spec.id: spec for spec in config.load_components()}
 
 
 class FakeStore:
-    def __init__(self, actions=(), inventories=()):
+    def __init__(self, actions=(), inventories=(), findings=()):
         self.kv = {}
         self._actions = list(actions)
         self._inventories = list(inventories)
+        self._findings = list(findings)
 
     def get_kv(self, key, default=None):
         return self.kv.get(key, default)
@@ -31,6 +32,9 @@ class FakeStore:
 
     def inventories(self):
         return list(self._inventories)
+
+    def open_findings(self):
+        return list(self._findings)
 
 
 def completed(argv, rc=0, out="", err=""):
@@ -63,18 +67,33 @@ class HealthProbeTests(unittest.TestCase):
         self.assertIn(("http://127.0.0.1:30145/", "remote.carter2099.com"), seen)
 
 
+def finding(component, *, fix_available=True, status="affected"):
+    return model.Finding(key=f"{component}|GHSA-1", component_id=component, group="GHSA-1",
+                         package=model.Package("npm", "lodash", "4.17.20"), advisory_ids=["GHSA-1"], cves=[],
+                         fixed_versions=["4.17.21"], fix_available=fix_available, status=status)
+
+
 class UnexercisedTests(unittest.TestCase):
-    def test_lists_fix_paths_without_a_successful_action(self):
+    def test_lists_only_actionable_fix_paths_without_a_successful_action(self):
         store = FakeStore(actions=[
             {"playbook": "release-rebuild", "component_id": "herdr-web-client", "status": "verified"},
             {"playbook": "repo-pr", "component_id": "herdr-web-client", "status": "failed"},
             {"playbook": "repo-pr", "component_id": "blog", "status": "verified"},
-        ])
-        specs = {k: SPECS[k] for k in ("herdr-web-client", "blog", "delta-neutral", "bun")}
+        ], findings=[finding("delta-neutral"), finding("blog"), finding("bun"),
+                     finding("beatz", fix_available=False)])
+        specs = {k: SPECS[k] for k in ("herdr-web-client", "blog", "delta-neutral", "bun", "beatz")}
         pairs = {(r["component"], r["playbook"]) for r in selfcheck.unexercised(store, specs)}
         # herdr's repo-pr path (taken over from release-rebuild for go-toolchain/go-module) only
-        # ever failed: action #65 was its first run.  bun is alert-only: nothing to exercise.
+        # ever failed: action #65 was its first run.  delta-neutral has a fixable finding for its
+        # never-run path; blog's path already succeeded; bun is alert-only; beatz's finding has
+        # no fix, so its path has nothing to exercise.
         self.assertEqual(pairs, {("herdr-web-client", "repo-pr"), ("delta-neutral", "repo-pr")})
+
+    def test_a_never_run_path_with_nothing_to_fix_is_not_listed(self):
+        specs = {k: SPECS[k] for k in ("herdr-web-client", "blog", "delta-neutral")}
+        self.assertEqual(selfcheck.unexercised(FakeStore(), specs), [])
+        fixed = FakeStore(findings=[finding("delta-neutral", status="fixed")])
+        self.assertEqual(selfcheck.unexercised(fixed, specs), [])
 
 
 class CoverageGapTests(unittest.TestCase):

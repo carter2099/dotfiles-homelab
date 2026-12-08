@@ -406,6 +406,9 @@ _RIG_STEPS = ("gamingrig_maintenance", "gamingrig_linux", "gamingrig")
 # which a skipped rig moves from Watching to Needs You.
 RIG_MAINTENANCE_SCAN_DAYS = 60
 RIG_MAINTENANCE_ESCALATE_DAYS = 30
+# A rig that is online and healthy but whose maintenance keeps failing (a contained,
+# `degraded` rig step) moves from Watching to Needs You after this many nights in a row.
+RIG_DEGRADED_ESCALATE_NIGHTS = 3
 # A failed rollback leaves a service in an unknown state: always Carter's.
 _ROLLBACK_UNVERIFIED = re.compile(
     r"(?i)rollback\s+(?:not\s+verified|failed)|ROLLBACK_FAILED|deployment or rollback failed")
@@ -509,7 +512,7 @@ def _rig_skipped_item(why, last_ok):
              "The steward never wakes the rig or switches its OS, by design.")
 
 
-def _rig_events(step, last_ok=None):
+def _rig_events(step, last_ok=None, failure_streak=1):
     """Gaming-rig maintenance as report items (changes, Watching, Needs You)."""
     status = step.get("status", "")
     rig = "Gaming rig"
@@ -594,10 +597,21 @@ def _rig_events(step, last_ok=None):
         items.append(_item(
             "needs", f"{rig} rebooted but its health check after the reboot did not pass",
             todo="Check the rig over SSH (ssh gamingrig-linux) or at the desk."))
-    if status in _P1_FAILURE_STATUSES and not any(i["kind"] in ("watch", "needs", "rollback")
-                                                  for i in items):
+    if status in _P1_FAILURE_STATUSES | {"degraded"} and not any(
+            i["kind"] in ("watch", "needs", "rollback") for i in items):
         items.append(_item("watch", f"{rig} maintenance {_failed_word(status)}: "
                            f"{_detail(step)}; {_RETRIES}"))
+    if status == "degraded" and failure_streak >= RIG_DEGRADED_ESCALATE_NIGHTS:
+        failing = [sub for sub in step.get("substeps", []) or []
+                   if sub.get("status") in _P1_FAILURE_STATUSES]
+        # The "retries tomorrow" lines have been retried for nights: Needs You replaces them.
+        items = [i for i in items if not (i["kind"] == "watch" and _RETRIES in i["text"])]
+        items.append(_item(
+            "needs", f"{rig} maintenance has failed {failure_streak} nights in a row",
+            why=_detail(failing[0] if failing else step, 200),
+            todo="The rig is up and healthy, so the failure is not transient. Check it over "
+                 "SSH (ssh gamingrig-linux) using the error above, then run "
+                 "`python3 ~/scripts/steward_rig_maintenance.py` to confirm it succeeds."))
     return items
 
 
@@ -686,7 +700,7 @@ def _toolchain_events(step):
     return items
 
 
-def _p1_events(applied, rig_last_ok=None):
+def _p1_events(applied, rig_last_ok=None, rig_failure_streak=1):
     """Every P1 maintenance step as report items, signal only (no-op steps vanish)."""
     applied = applied if isinstance(applied, dict) else {}
     items = []
@@ -711,7 +725,7 @@ def _p1_events(applied, rig_last_ok=None):
         pre, post = s.get("pre_version"), s.get("post_version")
         undo = s.get("revert") or ""
         if name in _RIG_STEPS:
-            items.extend(_rig_events(s, rig_last_ok))
+            items.extend(_rig_events(s, rig_last_ok, rig_failure_streak))
         elif name == "dependabot_merge":
             items.extend(_dependabot_events(s))
         elif name in ("openwebui_update", "openwebui"):
@@ -870,6 +884,38 @@ def _rig_last_maintained(run_dir, date_str, max_days=RIG_MAINTENANCE_SCAN_DAYS):
     if manual is not None:
         return {"date": (today - timedelta(days=manual)).strftime("%Y-%m-%d"), "nights": manual}
     return {"date": None, "days": max_days}
+
+
+def _rig_failure_streak(run_dir, date_str, max_days=RIG_MAINTENANCE_SCAN_DAYS):
+    """Nights in a row, tonight included, on which rig maintenance ran but did not succeed.
+
+    Earlier runs that skipped the rig (Windows, asleep) or are missing neither count
+    nor break the streak; an ok run or an ok manual record ends it.
+    """
+    try:
+        today = datetime.strptime(date_str, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return 1
+    base = Path(run_dir).parent
+    manual = _rig_manual_nights(base, today, max_days)
+    streak = 1
+    for back in range(1, max_days + 1):
+        if manual is not None and manual <= back:
+            break
+        path = base / (today - timedelta(days=back)).strftime("%Y-%m-%d") / "01-applied.json"
+        if not path.exists():
+            continue
+        try:
+            steps = read_json(path).get("steps") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        statuses = {s.get("status") for s in steps
+                    if isinstance(s, dict) and s.get("step") in _RIG_STEPS}
+        if "ok" in statuses:
+            break
+        if statuses & (_P1_FAILURE_STATUSES | {"degraded"}):
+            streak += 1
+    return streak
 
 
 def _host_reboot_status(run_dir):
@@ -2230,8 +2276,8 @@ def _html_security_watch(data, now=None):
 
 def _triage(applied, audit, fixes, *, steward_code=None, validation=None, heartbeat=None,
             troubleshoot=None, remediation=None, untracked_dotfiles=None, prev_dotfiles=None,
-            public=None, p0b=None, rig_last_ok=None, omp_login=None, omp_login_state=None,
-            security_watch=None, now=None):
+            public=None, p0b=None, rig_last_ok=None, rig_failure_streak=1, omp_login=None,
+            omp_login_state=None, security_watch=None, now=None):
     """Every report item, triaged once.
 
     Needs You is only for extreme items: a service still failing (P3 could not
@@ -2247,7 +2293,7 @@ def _triage(applied, audit, fixes, *, steward_code=None, validation=None, heartb
     """
     items = (
         _health_events(validation, heartbeat, troubleshoot)
-        + _p1_events(applied, rig_last_ok)
+        + _p1_events(applied, rig_last_ok, rig_failure_streak)
         + _route_events(audit, fixes)
         + _steward_code_events(steward_code)
         + _omp_login_events(omp_login, omp_login_state)
@@ -2799,8 +2845,9 @@ def _report_inputs(run_dir, setup_data):
         public = _load_prev_artifact(run_dir, prev_date, "09c-public-dotfiles.json") or {}
     except ValueError:
         prev_dotfiles, public = {}, {}
-    rig_skipped = any(isinstance(s, dict) and s.get("step") in _RIG_STEPS
-                      and s.get("status") == "skipped" for s in applied.get("steps") or [])
+    rig_statuses = {s.get("status") for s in applied.get("steps") or []
+                    if isinstance(s, dict) and s.get("step") in _RIG_STEPS}
+    rig_skipped = "skipped" in rig_statuses
     omp_login = setup_data.get("omp_login")
     if isinstance(omp_login, dict) and omp_login.get("status") in ("dead", "unknown"):
         # P0 may be cached from before a fix (--resume after `omp login`), and P0's own
@@ -2826,6 +2873,8 @@ def _report_inputs(run_dir, setup_data):
         public=public,
         p0b=_read_artifact(run_dir, "00b-session-memory.json", {}),
         rig_last_ok=_rig_last_maintained(run_dir, date_str) if rig_skipped else None,
+        rig_failure_streak=(_rig_failure_streak(run_dir, date_str)
+                            if "degraded" in rig_statuses else 1),
         security_watch=security_watch,
     )
     return {
@@ -2910,6 +2959,17 @@ def phase_8_render_send(run_dir, setup_data, dry_run=False):
             # A rendered report is not a successful phase if delivery failed.
             # Let the workflow record a failed, retryable attempt.
             raise RuntimeError(f"email send failed: {error}") from error
+        # notify-failure@ reads this to skip a second email when the unit fails
+        # after its report went out (same systemd invocation only). Best effort:
+        # without it notify-failure mails as before.
+        try:
+            atomic_write_text(run_dir / "08-sent.json", json.dumps({
+                "subject": subject,
+                "sent_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "invocation_id": os.environ.get("INVOCATION_ID", ""),
+            }) + "\n")
+        except OSError as error:
+            print(f"  sent marker not written: {error}")
     return {"subject": subject, "email_path": str(email_path)}
 
 

@@ -18,7 +18,15 @@ Every email is written for a reader who wants the system-level picture:
   finds the flaw) or NOT EXPLOITABLE HERE (a not-affected check on the running service
   passed), plus what happens next;
 * an issue that was emailed gets a follow-up FIXED or NOT EXPLOITABLE HERE email once that
-  is verified, so the last word on every alert is a confirmation;
+  is verified, so the last word on every alert is a confirmation; a confirmation is sent
+  once per email of the issue (journal to journal: ``resolved:<key>`` notified at/after
+  ``finding:<key>``), never re-sent because the resolving rescan's clock ran past the tick's;
+* a new urgent finding is held back (it still shows in report.json and the nightly steward
+  email) when it is not KEV/Zero Wire and either an autonomous fix covering it started less
+  than ``DEFER_IN_PROGRESS`` ago and is still running (a failure is emailed as ``action:``),
+  or a sibling on the same component/package/version was already emailed and is still open
+  and the new one is not more severe than every emailed sibling (one email per vulnerable
+  package, not one per CVE); a held-back finding was never emailed, so it gets no follow-up;
 * CVE ids, package versions and advisory ids stay in one small Details line.
 
 Only the two plain-English sentences ("What it is", "What it means here") may come from a
@@ -43,6 +51,7 @@ MAX_RENDERED = 25
 EMAIL_LOG_KEY = "urgent_email_log"     # kv: ISO send times of urgent emails (pruned to 8 days)
 EMAIL_LOG_RETENTION = timedelta(days=8)
 CONFIRM_WINDOW = timedelta(days=7)      # emailed issues resolved this recently get a FIXED email
+DEFER_IN_PROGRESS = timedelta(hours=6)  # a running autonomous fix this young holds its finding's email back
 
 # Item statuses (code-decided), most pressing first.
 STATUS_VULNERABLE = "STILL VULNERABLE"
@@ -83,6 +92,8 @@ _FAILED_WORDS = {"failed": "failed",
                  "rolled_back": "failed and was rolled back to the previous version",
                  "unverified": "finished, but a rescan still finds the flaw"}
 _RETRY = "The watcher retries every 15 minutes and emails you FIXED once the running service is verified clean."
+# Playbook refusals that hold until upstream publishes something new: no retry can succeed.
+_NO_FIX_PATH = re.compile(r"no newer\b", re.IGNORECASE)
 
 # Plain-language explanations (the only model-written text).
 EXPLAIN_KV = "notify_explanations"      # kv: {finding key: {digest, flaw, risk_here, at}}
@@ -236,6 +247,13 @@ def _open_status(f: model.Finding, spec, actions: list[dict], refused, not_affec
         group = [r for r in refused if r.component_id == f.component_id and r.playbook == pb_id]
         refusal = (next((r for r in group if f.key in r.finding_keys), None)
                    or next((r for r in group if not r.finding_keys), None))
+    if refusal is not None and _NO_FIX_PATH.match(refusal.reason):
+        return STATUS_VULNERABLE, status_text, (
+            f"No automatic fix path exists right now: {_sentence(refusal.reason)} Until a newer release ships "
+            f"the fixed {f.package.name}, nothing the watcher can deploy removes it. What you can do: rebuild or "
+            f"patch {name} by hand, limit who can reach it, or, if {name} never uses the vulnerable code, record "
+            "a not-affected check in scripts/security_watch/assessments.toml. If a newer release ships the fix, "
+            "the watcher deploys it and emails you FIXED.")
     if refusal is not None:
         return STATUS_VULNERABLE, status_text, f"The automatic fix did not run: {_sentence(refusal.reason)} {_RETRY}"
     return STATUS_VULNERABLE, status_text, f"The automatic fix has not run yet. {_RETRY}"
@@ -243,18 +261,26 @@ def _open_status(f: model.Finding, spec, actions: list[dict], refused, not_affec
 
 def open_issues(findings: list[model.Finding], store, specs, now: datetime, *, act_result=None,
                 not_affected=None) -> list[str]:
-    """One line per open urgent finding ("<service>: <status> (<what>)"); [] when none."""
+    """One line per vulnerable package of a service ("<service>: <status> (<package>, <id>
+    [and N more])", the most pressing status of its findings); [] when none."""
     urgent = [f for f in findings if f.urgency == model.URGENCY_URGENT and f.status != "fixed"]
     if not urgent:
         return []
     actions = _recent_actions(store, now)
     refused = list(act_result.refused) if act_result is not None else None
-    lines = []
+    order = {s: i for i, s in enumerate(_STATUS_ORDER)}
+    groups: dict[tuple, list[tuple[str, model.Finding]]] = {}
     for f in sorted(urgent, key=lambda f: (f.component_id, f.key)):
         spec = _spec(specs, f.component_id)
         status, _, _ = _open_status(f, spec, actions, refused, not_affected)
-        lines.append(f"{service_name(spec, f.component_id)}: {status.lower()} "
-                     f"({f.package.name}, {f.cves[0] if f.cves else f.group})")
+        groups.setdefault(_package_key(f), []).append((status, f))
+    lines = []
+    for rows in groups.values():
+        status = min((s for s, _ in rows), key=lambda s: order.get(s, len(order)))
+        f = rows[0][1]
+        more = f" and {len(rows) - 1} more" if len(rows) > 1 else ""
+        lines.append(f"{service_name(_spec(specs, f.component_id), f.component_id)}: {status.lower()} "
+                     f"({f.package.name}, {f.cves[0] if f.cves else f.group}{more})")
     return lines
 
 
@@ -268,6 +294,52 @@ def _recent_actions(store, now: datetime) -> list[dict]:
 def _finding_rank(f: model.Finding) -> tuple:
     return (RANK_CURATED_FINDING if (f.kev or f.zero_wire) else RANK_FINDING,
             _SEVERITY_RANK.get(f.severity, len(_SEVERITY_RANK)))
+
+
+def _package_key(f: model.Finding) -> tuple:
+    pkg = f.package
+    return (f.component_id, pkg.ecosystem, pkg.name, pkg.version)
+
+
+def _emailed(store, f: model.Finding) -> bool:
+    """``finding:<key>`` was emailed during the finding's current life (not before a reopen)."""
+    at = store.notified_at(f"finding:{f.key}")
+    first = model.parse_iso(f.first_seen)
+    return at is not None and (first is None or at >= first)
+
+
+def _fix_in_flight(f: model.Finding, actions: list[dict], now: datetime) -> bool:
+    """A running/pending fix covering ``f`` started less than ``DEFER_IN_PROGRESS`` ago."""
+    action = _covering(actions, f.key)
+    if action is None or action.get("status") not in ("running", "pending"):
+        return False
+    started = model.parse_iso(action.get("started_at"))
+    return started is not None and now - started < DEFER_IN_PROGRESS
+
+
+def _held_back(findings: list[model.Finding], store, actions: list[dict], now: datetime) -> set[str]:
+    """Keys of urgent findings not emailed yet whose email is held back (see module doc)."""
+    open_ = [f for f in findings if f.status != "fixed"]
+    candidates = [f for f in open_ if f.urgency == model.URGENCY_URGENT and not (f.kev or f.zero_wire)]
+    if not candidates:
+        return set()
+    wanted = {_package_key(f) for f in candidates}
+    emailed: dict[tuple, list[model.Finding]] = {}
+    for f in open_:
+        if _package_key(f) in wanted and _emailed(store, f):
+            emailed.setdefault(_package_key(f), []).append(f)
+    held = set()
+    for f in candidates:
+        if any(g.key == f.key for g in emailed.get(_package_key(f), ())):
+            continue   # already emailed: send_urgent's journal dedupes it
+        if _fix_in_flight(f, actions, now):
+            held.add(f.key)
+            continue
+        siblings = [g for g in emailed.get(_package_key(f), ()) if g.key != f.key]
+        rank = _SEVERITY_RANK.get(f.severity, len(_SEVERITY_RANK))
+        if siblings and rank >= min(_SEVERITY_RANK.get(g.severity, len(_SEVERITY_RANK)) for g in siblings):
+            held.add(f.key)
+    return held
 
 
 def _finding_item(f: model.Finding, spec, actions: list[dict], refused, not_affected) -> dict:
@@ -301,7 +373,7 @@ def _installed(store, f: model.Finding, resolved_at: datetime) -> tuple[list[str
 
 
 def _resolved_item(f: model.Finding, spec, store, actions: list[dict], resolved_at: datetime,
-                   not_affected) -> dict:
+                   emailed: datetime, not_affected) -> dict:
     """FIXED only when the closing scan saw a different (or no) version of the package; the
     same version still installed means the advisory data changed, not the homelab."""
     name = _short(service_name(spec, f.component_id))
@@ -348,7 +420,8 @@ def _resolved_item(f: model.Finding, spec, store, actions: list[dict], resolved_
         nxt = f"Nothing is required; the next complete scan of {name} raises it again if the flaw is still there."
     return {
         "dedupe": f"resolved:{f.key}",
-        "since": model.iso(resolved_at),
+        # One confirmation per email of the issue (a reopened, re-emailed issue gets another).
+        "since": model.iso(emailed),
         "status": status,
         "title": service_name(spec, f.component_id),
         "sections": [("Status", text), ("Next", nxt)],
@@ -399,7 +472,8 @@ def urgent_items(findings: list[model.Finding], new_signals: list[model.Signal],
 
     * every open urgent finding (``finding:<key>``), with its code-decided status: journaled
       actions covering it, else ``act_result`` (this tick's ``act.ActResult``; None when the
-      act phase did not run) and ``not_affected`` (this tick's assessment verdicts);
+      act phase did not run) and ``not_affected`` (this tick's assessment verdicts); except
+      the ones ``_held_back`` (a young fix in flight, or an emailed open sibling);
     * FIXED confirmations (``resolved:<key>``) for emailed findings resolved within
       ``CONFIRM_WINDOW``, and NOT EXPLOITABLE HERE confirmations (``safe:<key>``) for emailed
       findings a passing not-affected check made low;
@@ -410,9 +484,11 @@ def urgent_items(findings: list[model.Finding], new_signals: list[model.Signal],
     items: list[dict] = []
     actions = _recent_actions(store, now)
     refused = list(act_result.refused) if act_result is not None else None
+    held = _held_back(findings, store, actions, now)
     for f in findings:
         if f.urgency == model.URGENCY_URGENT and f.status != "fixed":
-            items.append(_finding_item(f, _spec(specs, f.component_id), actions, refused, not_affected))
+            if f.key not in held:
+                items.append(_finding_item(f, _spec(specs, f.component_id), actions, refused, not_affected))
         elif f.status != "fixed" and store.notified_at(f"finding:{f.key}") is not None:
             passing = _assessment(f, not_affected, ok=True)
             if passing is not None:
@@ -426,12 +502,14 @@ def urgent_items(findings: list[model.Finding], new_signals: list[model.Signal],
         if resolved_at is None or emailed is None or emailed > resolved_at:
             continue
         sent = store.notified_at(f"resolved:{f.key}")
-        if sent is not None and sent >= resolved_at:
+        # Journal to journal: resolved_at comes from the resolving rescan's clock, which can run
+        # minutes past the tick clock that stamps notifications (act's rescan, 2026-12-06).
+        if sent is not None and sent >= emailed:
             continue   # already confirmed: skip the inventory reads
         if fix_actions is None:
             fix_actions = store.actions_since(now - CONFIRM_WINDOW - timedelta(days=2))
         resolved.append(_resolved_item(f, _spec(specs, f.component_id), store, fix_actions, resolved_at,
-                                       not_affected))
+                                       emailed, not_affected))
     items.extend(reversed(resolved))   # newest resolution first
 
     php_running: bool | None = None

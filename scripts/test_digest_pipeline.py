@@ -1084,6 +1084,39 @@ def test_cross_day_event_terms_match_number_unit_spellings() -> None:
         check("headline/event wording" in rejected["rejection_reason"], rejected)
 
 
+def test_cross_day_wording_dedup_requires_shared_named_entity() -> None:
+    """Two launches sharing only category vocabulary are different events.
+
+    Regression for 2026-12-02/05 AI & Tech: VentureBeat's MiniMax M4 frontier
+    model was rejected as Amazon's Ergo 1.0 open-weight frontier model launch.
+    """
+    from news_publish import _frequency_of
+
+    ergo = {
+        "title": "Amazon launches Ergo 1.0, its first open-weight frontier model, at AWS re:Invent",
+        "event": "Amazon launches Ergo 1.0, its first open-weight frontier model, at AWS re:Invent",
+        "url": "https://wire.example/article/amazon-ergo-open-weight-frontier-model",
+        "editorial_significance": "high", "date_published": "2026-12-02",
+    }
+    minimax = {
+        "title": "MiniMax M4 is here: a new frontier model optimized for non-Nvidia chips with "
+                 "open weights to come",
+        "event": "MiniMax releases M4, a frontier model optimized for non-Nvidia chips, with open "
+                 "weights to follow",
+        "event_terms": ["MiniMax", "M4"],
+        "url": "https://venturebeat.com/ai/minimax-m4-is-here",
+        "editorial_significance": "high", "date_published": "2026-12-04",
+    }
+    frequency = _frequency_of([{"fresh": [ergo, minimax]}])
+    check(not research._cross_day_same_event(ergo, minimax, frequency, date(2026, 12, 5)),
+          "MiniMax M4 launch matched Amazon's Ergo launch on category wording")
+    rerun = {**ergo, "title": "Amazon's Ergo 1.0 is an open-weight frontier model",
+             "url": "https://wire.example/article/amazon-ergo-1-open-weight",
+             "date_published": "2026-12-03"}
+    check(research._cross_day_same_event(ergo, rerun, frequency, date(2026, 12, 4)),
+          "Ergo re-report no longer matched the published Ergo story")
+
+
 def test_recent_coverage_blocks_redated_url_of_same_article() -> None:
     """A publisher re-dating a covered article's URL cannot re-run the story.
 
@@ -4538,6 +4571,7 @@ def main() -> None:
         test_cross_day_restatement_blocks_rerun_four_days_later,
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,
+        test_cross_day_wording_dedup_requires_shared_named_entity,
         test_recent_coverage_blocks_redated_url_of_same_article,
         test_recent_publication_blocks_repeat_named_by_event_terms,
         test_recent_publication_blocks_event_terms_repeat_beyond_date_gap,

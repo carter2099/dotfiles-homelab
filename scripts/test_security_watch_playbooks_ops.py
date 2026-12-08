@@ -291,7 +291,7 @@ class StewardImageTests(TempHomeCase):
                        self.CANDIDATE], [c[:8] for c in run.calls])
         order = [c[0] if c[0] != "docker" else " ".join(c[:2]) for c in run.calls]
         self.assertEqual(order, ["docker build", "docker run", "docker inspect", "docker tag", up_sh,
-                                 "docker image"])
+                                 "docker images", "docker image"])
         self.assertEqual(run.called(["docker", "tag"]), [["docker", "tag", self.RUNNING, self.ROLLBACK]])
         self.assertEqual(run.envs[up_sh]["SECURITY_REFRESH"], self.STAMP)
         self.assertEqual(run.called(["docker", "image", "rm"]), [["docker", "image", "rm", self.CANDIDATE]])
@@ -407,6 +407,160 @@ class StewardImageTests(TempHomeCase):
         self.assertIs(outcome.state["production_touched"], True)
         self.assertIn("stopped open-webui", outcome.detail)
         self.assertEqual(outcome.state["verified_keys"], [f.key])
+
+    OWUI_PIN = f"ghcr.io/open-webui/open-webui:0.13.5@{digest('a')}"
+    OWUI_ROLLBACK = "openwebui-local:rollback-20261103T120000Z"
+    OWUI_CANDIDATE = "openwebui-local:candidate-20261103T120000Z"
+    PIP_TEXT = "# same-line pins\npypdf==6.21.2\n"
+
+    def owui_up(self):
+        compose = self.home / "open-webui" / "docker-compose.yml"
+        compose.parent.mkdir(exist_ok=True)
+        self.owui_compose_text = (
+            "services:\n  open-webui:\n    build:\n      context: .\n      args:\n"
+            f"        OPENWEBUI_BASE: {self.OWUI_PIN}\n"
+            "        SECURITY_REFRESH: ${SECURITY_REFRESH:-0}\n"
+            "    image: openwebui-local:current\n    container_name: open-webui\n")
+        compose.write_text(self.owui_compose_text)
+        (compose.parent / "Dockerfile").write_text("ARG OPENWEBUI_BASE\nFROM ${OPENWEBUI_BASE}\n")
+        (compose.parent / "pip-security.txt").write_text(self.PIP_TEXT)
+        return SimpleNamespace(
+            OPENWEBUI_COMPOSE=compose, OPENWEBUI_IMAGE=steward_updates.OPENWEBUI_IMAGE,
+            OPENWEBUI_RECOVERY_ROOT=self.home / "backups", GH_API=steward_updates.GH_API,
+            _semver=steward_updates._semver,
+            _p1_openwebui=mock.Mock(side_effect=AssertionError("release path must not run")))
+
+    @staticmethod
+    def owui_fetch(up, tag="v0.13.5"):
+        return FakeFetch({up.GH_API: {"tag_name": tag, "draft": False, "prerelease": False,
+                                      "published_at": "2026-11-20T00:00:00Z"}})
+
+    @staticmethod
+    def owui_spec():
+        return spec(id="open-webui", owner="steward-openwebui", lock="open-webui", container="open-webui",
+                    health=["http://127.0.0.1:48100/api/version"], python=["python3"])
+
+    @staticmethod
+    def owui_findings():
+        return [finding("open-webui", "Debian:13", "ffmpeg", "7:7.1.5-0+deb13u1", ["7:7.1.6-0+deb13u1"],
+                        group="CVE-2026-125214"),
+                finding("open-webui", "PyPI", "pypdf", "6.21.2", ["6.21.4"], group="CVE-2026-2"),
+                finding("open-webui", "PyPI", "starlette", "0.47.3", ["0.49.1"], group="CVE-2026-3")]
+
+    def owui_run(self, up_rc=0):
+        run = EnvRun()
+        run.on(["docker", "build"], lambda argv: (0, (Path(argv[-1]) / "pip-security.txt").read_text()))
+        run.on(["docker", "run", "--rm", "--network", "none", "--entrypoint", "dpkg-query"],
+               (0, "ffmpeg\t7:7.1.6-0+deb13u1\n"))
+        run.on(["docker", "run", "--rm", "--network", "none", "--entrypoint", "python3"],
+               (0, "pypdf\t6.21.4\nstarlette\t0.47.3\n"))
+        run.on(["docker", "inspect"], (0, self.RUNNING + "\n"))
+        run.on(["docker", "images"], (0, "current\nrollback-20261101T000000Z\nrollback-20261102T000000Z\n"
+                                         "rollback-20261103T120000Z\n"))
+        run.on([str(self.home / "open-webui" / "up.sh")], (up_rc, ""))
+        return run
+
+    def owui_plan(self, up, findings):
+        return self.pb(playbooks_ops.StewardOpenWebUI, updates=up).plan(
+            findings, self.owui_spec(), make_ctx(fetch=self.owui_fetch(up)))
+
+    def test_openwebui_plan_refreshes_derived_image_when_no_newer_release(self):
+        up = self.owui_up()
+        ffmpeg, pypdf, starlette = self.owui_findings()
+        plan = self.owui_plan(up, [ffmpeg, pypdf, starlette])
+        self.assertIsInstance(plan, Plan)
+        # starlette's fix is on another minor line: left open, not planned.
+        self.assertEqual(plan.finding_keys, [ffmpeg.key, pypdf.key])
+        self.assertEqual(plan.target, "open-webui derived image refresh "
+                                      "(Debian security updates for ffmpeg; PyPI pypdf==6.21.4)")
+        self.assertIsNone(plan.release_published)
+        self.assertEqual(plan.lock_keys, ["open-webui"])
+        pip = str(up.OPENWEBUI_COMPOSE.parent / "pip-security.txt")
+        self.assertEqual(plan.state["files"], {pip: [self.PIP_TEXT, "# same-line pins\npypdf==6.21.4\n"]})
+        self.assertIn("left open (no derived-refresh fix): starlette 0.47.3", plan.steps)
+
+    def test_openwebui_plan_refuses_when_nothing_is_fixable_by_refresh(self):
+        up = self.owui_up()
+        result = self.owui_plan(up, [self.owui_findings()[2]])
+        self.assertIsInstance(result, Refusal)
+        self.assertTrue(result.alert)
+        self.assertTrue(result.reason.startswith("no newer stable Open WebUI release; current image 0.13.5 "
+                                                 "still ships starlette 0.47.3"), result.reason)
+
+    def test_openwebui_newer_release_still_uses_the_steward_with_a_digest_pin(self):
+        up = self.owui_up()
+        plan = self.pb(playbooks_ops.StewardOpenWebUI, updates=up).plan(
+            self.owui_findings()[:1], self.owui_spec(), make_ctx(fetch=self.owui_fetch(up, "v0.13.6")))
+        self.assertIsInstance(plan, Plan)
+        self.assertEqual(plan.state["image"], "ghcr.io/open-webui/open-webui:0.13.6")
+        self.assertEqual(plan.state["current"], "0.13.5")
+        self.assertNotIn("refresh", plan.state)
+
+    def test_openwebui_refresh_builds_with_new_pins_deploys_and_prunes(self):
+        up = self.owui_up()
+        findings = self.owui_findings()[:2]
+        plan = self.owui_plan(up, findings)
+        run = self.owui_run()
+        ctx = make_ctx(run=run, specs={"open-webui": self.owui_spec()}, findings=findings)
+        pb = self.pb(playbooks_ops.StewardOpenWebUI, updates=up,
+                     querybatch=self.osv({"7:7.1.5-0+deb13u1", "6.21.2"}), probe=lambda url, host: 200)
+        outcome = pb.apply(plan, ctx)
+        self.assertEqual(outcome.status, "done", outcome.detail)
+        self.assertEqual(outcome.state["verified_keys"], [f.key for f in findings])
+        [build] = run.called(["docker", "build"])
+        self.assertEqual(build[:7], ["docker", "build", "--build-arg", f"OPENWEBUI_BASE={self.OWUI_PIN}",
+                                     "--build-arg", f"SECURITY_REFRESH={self.STAMP}", "-t"])
+        self.assertNotEqual(build[-1], str(up.OPENWEBUI_COMPOSE.parent))  # temp context with the new pins
+        self.assertEqual((up.OPENWEBUI_COMPOSE.parent / "pip-security.txt").read_text(),
+                         "# same-line pins\npypdf==6.21.4\n")
+        self.assertEqual(up.OPENWEBUI_COMPOSE.read_text(), self.owui_compose_text)
+        self.assertEqual(run.called(["docker", "tag"]), [["docker", "tag", self.RUNNING, self.OWUI_ROLLBACK]])
+        self.assertEqual(run.envs[str(up.OPENWEBUI_COMPOSE.parent / "up.sh")]["SECURITY_REFRESH"], self.STAMP)
+        self.assertEqual(run.called(["docker", "image", "rm"]), [
+            ["docker", "image", "rm", "openwebui-local:rollback-20261101T000000Z"],
+            ["docker", "image", "rm", self.OWUI_CANDIDATE]])
+        self.assertEqual(ctx.lock_calls, [("open-webui", 5, "security-watch:steward-openwebui")])
+        up._p1_openwebui.assert_not_called()
+
+    def test_openwebui_refresh_rolls_back_compose_and_pins_on_health_failure(self):
+        up = self.owui_up()
+        findings = self.owui_findings()[:2]
+        plan = self.owui_plan(up, findings)
+        run = self.owui_run()
+        restore = ["docker", "tag", self.OWUI_ROLLBACK, "openwebui-local:current"]
+        probe = lambda url, host: 200 if run.called(restore) else 503
+        ctx = make_ctx(run=run, specs={"open-webui": self.owui_spec()}, findings=findings)
+        pb = self.pb(playbooks_ops.StewardOpenWebUI, updates=up,
+                     querybatch=self.osv({"7:7.1.5-0+deb13u1", "6.21.2"}), probe=probe)
+        outcome = pb.apply(plan, ctx)
+        self.assertEqual(outcome.status, "rolled_back", outcome.detail)
+        self.assertIs(outcome.state["production_touched"], True)
+        self.assertIn("health failed", outcome.detail)
+        self.assertIn("pip-security.txt", outcome.detail)
+        self.assertEqual((up.OPENWEBUI_COMPOSE.parent / "pip-security.txt").read_text(), self.PIP_TEXT)
+        self.assertEqual(up.OPENWEBUI_COMPOSE.read_text(), self.owui_compose_text)
+        self.assertEqual(run.called(restore), [restore])
+        self.assertEqual(run.called(["docker", "compose"]), [[
+            "docker", "compose", "-f", str(up.OPENWEBUI_COMPOSE), "up", "-d", "--no-build", "--force-recreate"]])
+        self.assertEqual(run.called(["docker", "images"]), [])  # no pruning after a failure
+
+    def test_openwebui_refresh_refuses_when_pins_changed_since_the_plan(self):
+        up = self.owui_up()
+        findings = self.owui_findings()[:2]
+        plan = self.owui_plan(up, findings)
+        (up.OPENWEBUI_COMPOSE.parent / "pip-security.txt").write_text("pypdf==6.21.3\n")
+        run = self.owui_run()
+        ctx = make_ctx(run=run, specs={"open-webui": self.owui_spec()}, findings=findings)
+        outcome = self.pb(playbooks_ops.StewardOpenWebUI, updates=up).apply(plan, ctx)
+        self.assertEqual(outcome.status, "refused")
+        self.assertIs(outcome.state["production_touched"], False)
+        self.assertEqual(run.calls, [])
+
+    def test_merge_pip_pins_raises_appends_and_never_lowers(self):
+        text = "# c\nPyPDF==6.21.4\njoserfc==1.7.4  # note\n"
+        self.assertEqual(playbooks_ops._merge_pip_pins(text, {"pypdf": "6.21.3", "joserfc": "1.7.5",
+                                                               "aiohttp": "3.14.4"}),
+                         "# c\nPyPDF==6.21.4\njoserfc==1.7.5\naiohttp==3.14.4\n")
 
     def searxng_case(self, fixed_in):
         """Running 10-01; tags: 1 day (too young for act's gate), 4 days (past 72 h, not 7-day

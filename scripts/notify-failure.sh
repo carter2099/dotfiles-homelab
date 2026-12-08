@@ -9,6 +9,13 @@
 # (Restart=on-failure passes through "failed" on every crash) cannot storm.
 # A unit systemd does not know (e.g. notify-failure@review-test.service) is
 # treated as a manual test and the subject is marked TEST.
+#
+# The steward's own report email already covers its run: when a steward unit
+# fails after P8 sent that report, P8's <run_dir>/08-sent.json carries the
+# failed run's systemd InvocationID and this script logs instead of mailing.
+# Without that positive proof (no marker, another invocation, unreadable
+# state), or when a phase after P8 failed (`unreported_failures`, so the
+# report never mentioned it), it mails as usual.
 set -euo pipefail
 
 unit="${1:?usage: notify-failure.sh <unit-name>}"
@@ -25,6 +32,40 @@ state_file="$state_dir/$unit"
 
 exec 9>"$state_file.lock"
 flock 9
+
+# True only when the steward's report email for this exact unit invocation
+# was sent (see the header); prints that email's subject.
+steward_report_sent() {
+  case "$unit" in
+    homelab-steward.service|homelab-steward-resume.service) ;;
+    *) return 1 ;;
+  esac
+  local invocation
+  invocation="$(systemctl --user show -p InvocationID --value -- "$unit" 2>/dev/null)" || return 1
+  [[ "$invocation" =~ ^[0-9a-f]{32}$ ]] || return 1
+  python3 - "${STEWARD_RUN_BASE:-$HOME/digests/steward}" "$invocation" <<'PY'
+import json, sys
+from pathlib import Path
+
+base, invocation = Path(sys.argv[1]), sys.argv[2]
+markers = sorted(base.glob("*/08-sent.json"), key=lambda p: p.stat().st_mtime)[-3:]
+for marker in reversed(markers):
+    try:
+        data = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        continue
+    if (isinstance(data, dict) and data.get("invocation_id") == invocation and data.get("subject")
+            and not data.get("unreported_failures")):
+        print(str(data["subject"])[:200])
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+if report_subject="$(steward_report_sent 2>/dev/null)"; then
+  echo "[notify-failure] ${unit}: not emailed; the steward already sent its report for this run (${report_subject})"
+  exit 0
+fi
 
 now="$(date +%s)"
 last_sent=0

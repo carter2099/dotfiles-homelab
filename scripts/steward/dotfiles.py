@@ -195,6 +195,9 @@ _SECRET_ASSIGNMENT = re.compile(
 
 # These are the only work-tree roots P9b may ever consider.  The path check is
 # component-aware; a prefix such as ``~/.config.evil`` is not accepted.
+# Under ``news/`` only the compose file is in (the rest of news/ was never in
+# scope): security-watch's compose-digest playbook rewrites its NGINX_BASE pin
+# unattended, like the open-webui/searxng/freshrss compose pins.
 def allowed_prefixes(home: Path | None = None) -> tuple[Path, ...]:
     root = Path(home if home is not None else HOME)
     return tuple(
@@ -208,6 +211,7 @@ def allowed_prefixes(home: Path | None = None) -> tuple[Path, ...]:
             "open-webui",
             "searxng",
             "freshrss",
+            "news/docker-compose.yml",
             ".config/systemd/user",
         )
     )

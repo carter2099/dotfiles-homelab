@@ -118,6 +118,9 @@ scripts/.claude-digests-backup/
 /.omp/run/
 /.omp/stats.db*
 /.omp/webcache/
+/.omp/agent/codex-client-version.json
+/.omp/debug/
+/.omp/update/
 /agent-state/
 /backups/
 /beatz/

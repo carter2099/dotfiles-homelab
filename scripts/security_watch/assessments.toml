@@ -36,7 +36,7 @@ reason = "the sshole bypass needs sshd built without PAM on musl libc with passw
 verified = "2026-11-10"
 
 [[not_affected.checks]]
-argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes", "gamingrig-linux", "ldd /usr/sbin/sshd && sudo -n sshd -T"]
+argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1", "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "gamingrig-linux", "ldd /usr/sbin/sshd && sudo -n sshd -T"]
 expect = '(?ms)\A(?=.*libc\.so\.6)(?=.*^passwordauthentication no$)(?=.*^kbdinteractiveauthentication no$)'
 
 [[not_affected]]

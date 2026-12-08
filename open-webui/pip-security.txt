@@ -1,0 +1,6 @@
+# Same-line PyPI security pins for the derived Open WebUI image (Dockerfile).
+# One `name==X.Y.Z` per line. Installed only when the pinned base ships the
+# package at a lower version on the same major.minor line; security-watch's
+# steward-openwebui refresh writes these and restores this file on rollback.
+pypdf==6.21.4
+joserfc==1.7.6

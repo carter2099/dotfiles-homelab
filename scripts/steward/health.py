@@ -97,6 +97,8 @@ from .runtime import (
 )
 from .updates import (
     FRESHRSS_COMPOSE,
+    OPENWEBUI_IMAGE,
+    OPENWEBUI_PIN_RE,
     _OMP_PKG,
     _RIG_HOST_KEY_PATTERNS,
     _RIG_TIMEOUT_PATTERNS,
@@ -144,6 +146,38 @@ from .updates import (
     _wait_searxng_healthy,
     phase_1_apply,
 )
+
+
+def _openwebui_image_check():
+    """Running Open WebUI version vs the compose base pin.
+
+    The container runs the local derived image (openwebui-local:current), so its
+    image name says nothing; the upstream version label it inherits from the
+    base does.
+    """
+    check = {"name": "openwebui_image_match", "status": "skipped"}
+    try:
+        running_version = run_capture(
+            ["docker", "inspect", "open-webui", "--format",
+             '{{index .Config.Labels "org.opencontainers.image.version"}}']).strip()
+        if not running_version:
+            check["reason"] = "container not found or has no version label"
+        elif not OPENWEBUI_COMPOSE.exists():
+            check["reason"] = "compose file missing"
+        else:
+            pins = OPENWEBUI_PIN_RE.findall(OPENWEBUI_COMPOSE.read_text())
+            if len(pins) == 1:
+                pin_version = pins[0][0]
+                check.update(running_version=running_version, pin_version=pin_version,
+                             status="ok" if running_version == pin_version else "warning")
+            else:
+                check["reason"] = (
+                    f"expected one {OPENWEBUI_IMAGE}:<X.Y.Z>@sha256 pin, found {len(pins)}")
+    except Exception as e:
+        check["status"] = "error"
+        check["error"] = str(e)
+    return check
+
 
 def phase_2_validate(run_dir):
     """Phase 2: run all validation checks."""
@@ -217,33 +251,7 @@ def phase_2_validate(run_dir):
         "fallback_active": fallback_active,
     })
 
-    # open-webui running image vs compose tag
-    owu_image_check = {"name": "openwebui_image_match", "status": "skipped"}
-    try:
-        running_image = run_capture(
-            ["docker", "inspect", "open-webui", "--format", "{{.Config.Image}}"])
-        if running_image:
-            if OPENWEBUI_COMPOSE.exists():
-                compose_text = OPENWEBUI_COMPOSE.read_text()
-                compose_m = re.search(r"ghcr\.io/open-webui/open-webui:([^\s\"']+)", compose_text)
-                compose_tag = compose_m.group(1) if compose_m else None
-                if compose_tag:
-                    owu_image_check["running_image"] = running_image
-                    owu_image_check["compose_tag"] = compose_tag
-                    if compose_tag in running_image:
-                        owu_image_check["status"] = "ok"
-                    else:
-                        owu_image_check["status"] = "warning"
-                else:
-                    owu_image_check["reason"] = "could not parse compose tag"
-            else:
-                owu_image_check["reason"] = "compose file missing"
-        else:
-            owu_image_check["reason"] = "container not found or not running"
-    except Exception as e:
-        owu_image_check["status"] = "error"
-        owu_image_check["error"] = str(e)
-    checks.append(owu_image_check)
+    checks.append(_openwebui_image_check())
 
     # CF tunnel connector health
     cf_check = {"name": "endpoint_tunnel-health", "status": "skipped"}

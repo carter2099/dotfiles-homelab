@@ -1,6 +1,15 @@
 services:
   open-webui:
-    image: ghcr.io/open-webui/open-webui:0.13.5
+    # Local derived build (Dockerfile): the pinned upstream image below, which
+    # steward P1 bumps, plus a Debian security-update layer and same-line PyPI
+    # pins from pip-security.txt. SECURITY_REFRESH is set by up.sh; a new value
+    # rebuilds those layers.
+    build:
+      context: .
+      args:
+        OPENWEBUI_BASE: ghcr.io/open-webui/open-webui:0.14.0@sha256:91698f9fdb11b70a07db780f95a1d4dd06ffdfa36a0830424bb0ff4312e12c10
+        SECURITY_REFRESH: ${SECURITY_REFRESH:-0}
+    image: openwebui-local:current
     container_name: open-webui
     restart: unless-stopped
     mem_limit: 4g
@@ -22,12 +31,9 @@ services:
       - WEBUI_NAME=Homelab Chat
     volumes:
       - open-webui:/app/backend/data
-      # 2026-10 eMudhra CA compromise: use the host's patched trust store (dir = bundle + OpenSSL hash dir); remove once upstream image ships certifi >= 2026.10.19 and patched ca-certificates.
+      # 2026-10 eMudhra CA compromise: use the host's patched system trust store (bundle + OpenSSL hash dir).
+      # The Python bundles need no mount: the image's certifi is >= 2026.10.19.
       - /etc/ssl/certs:/etc/ssl/certs:ro
-      - /etc/ssl/certs/ca-certificates.crt:/usr/local/lib/python3.11/site-packages/certifi/cacert.pem:ro
-      - /etc/ssl/certs/ca-certificates.crt:/usr/local/lib/python3.11/site-packages/pip/_vendor/certifi/cacert.pem:ro
-      - /etc/ssl/certs/ca-certificates.crt:/usr/local/lib/python3.11/site-packages/botocore/cacert.pem:ro
-      - /etc/ssl/certs/ca-certificates.crt:/usr/local/lib/python3.11/site-packages/grpc/_cython/_credentials/roots.pem:ro
     networks:
       owui-host:             # dedicated host-access bridge; attach nothing else to it
         gw_priority: 1       # default route (egress) via br-owui

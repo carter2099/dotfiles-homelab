@@ -33,8 +33,12 @@ DPKG_STATUS = "/var/lib/dpkg/status"
 KERNEL_SIGNATURE = "/proc/version_signature"
 RIG_HEALTH_URL = "http://127.0.0.1:8081/health"
 RIG_HOST = "gamingrig-linux"
+# Never join or start a ControlPersist master: security-watch.service is a oneshot with
+# KillMode=control-group, so a master it spawns dies at unit exit and kills every other
+# session multiplexed on it (the steward's rig apt-get, Dec 6).
 RIG_SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ConnectionAttempts=1",
-           "-o", "StrictHostKeyChecking=yes", RIG_HOST]
+           "-o", "StrictHostKeyChecking=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+           RIG_HOST]
 
 # Prints [[name, version], ...] for every installed distribution (works without pip).
 PY_METADATA = (

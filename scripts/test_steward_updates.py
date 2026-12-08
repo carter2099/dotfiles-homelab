@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 import jev
 from steward import dotfiles
 
-from steward import audit, config, fixes, report, routing, updates
+from steward import audit, config, fixes, report, routing, updates, workflow
 import steward_rig_maintenance
 
 _ISOLATED_STATE = None
@@ -227,7 +227,8 @@ class DelayedUpdateTests(unittest.TestCase):
             compose = Path(tmp) / "docker-compose.yml"
             original = (
                 "services:\n  open-webui:\n"
-                "    image: ghcr.io/open-webui/open-webui:0.11.1\n"
+                "    build:\n      args:\n        OPENWEBUI_BASE: "
+                "ghcr.io/open-webui/open-webui:0.11.1@sha256:" + "1" * 64 + "\n"
             )
             compose.write_text(original)
             with (
@@ -256,7 +257,8 @@ class DelayedUpdateTests(unittest.TestCase):
             compose = Path(tmp) / "docker-compose.yml"
             compose.write_text(
                 "services:\n  open-webui:\n"
-                "    image: ghcr.io/open-webui/open-webui:0.11.4\n"
+                "    build:\n      args:\n        OPENWEBUI_BASE: "
+                "ghcr.io/open-webui/open-webui:0.11.4@sha256:" + "1" * 64 + "\n"
             )
             with (
                 patch.object(updates, "OPENWEBUI_COMPOSE", compose),
@@ -1277,31 +1279,127 @@ class GamingRigMaintenanceTests(unittest.TestCase):
         for name in names:
             self.assertIn(report._RIG_GATES[name], texts)
 
+    def _rig_with(self, apt=None, health=None):
+        """Run _p1_gamingrig_maintenance with stubbed substeps (no reboot)."""
+        with (
+            patch.object(updates, "_rig_platform_probe", return_value=self._linux_probe()),
+            patch.object(updates, "_rig_apt_upgrade", return_value=apt or {
+                "step": "apt_upgrade", "status": "ok", "upgraded_count": 0}),
+            patch.object(updates, "_rig_herdr_update",
+                         return_value={"step": "herdr_update", "status": "skipped"}),
+            patch.object(updates, "_rig_omp_update",
+                         return_value={"step": "omp_update", "status": "skipped"}),
+            patch.object(updates, "_rig_reboot_required",
+                         return_value={"step": "reboot_required", "status": "skipped",
+                                       "required": False}),
+            patch.object(updates, "_rig_health_checks",
+                         return_value=health or self._healthy()),
+        ):
+            return updates._p1_gamingrig_maintenance()
+
     def test_rig_apply_failure_is_watching_not_needs_you(self):
-        applied = {
-            "steps": [
-                {
-                    "step": "other_update",
-                    "status": "ok",
-                },
-                {
-                    "step": "gamingrig_maintenance",
-                    "host": "gamingrig-linux",
-                    "status": "failed",
-                    "substeps": [{
-                        "step": "apt_upgrade",
-                        "status": "failed",
-                        "error": "apt unavailable",
-                    }],
-                },
-            ],
-        }
+        # 2026-12-06: the rig's apt update lost its ssh transport while the rig
+        # stayed healthy; P1 failed and the email said "Nightly maintenance failed".
+        rig = self._rig_with(apt={
+            "step": "apt_upgrade", "status": "failed",
+            "error": "ssh transport failed (exit 255): connection dropped",
+        })
+        self.assertEqual(rig["status"], "degraded")
+        applied = updates._finish_p1(
+            None, {"steps": [{"step": "other_update", "status": "ok"}, rig]},
+            progress=lambda data: None)
+        self.assertFalse(applied.get("phase_failed"))
+        self.assertEqual(applied["phase_status"], "degraded")
+        legacy = {"steps": applied["steps"]}
+        workflow._infer_apply_outcome(legacy)
+        self.assertEqual(legacy.get("phase_status"), "degraded")
         triaged = report._triage(applied, {"sections": []}, {"sections": []})
         self.assertEqual(triaged["needs"], [])
-        self.assertTrue(any("apt unavailable" in w["text"] for w in triaged["watching"]))
+        self.assertTrue(any("package upgrade failed" in w["text"]
+                            and "ssh transport failed" in w["text"]
+                            and "retries tomorrow" in w["text"]
+                            for w in triaged["watching"]))
         self.assertEqual(triaged["verdict"], ("ok", "All good"))
         deterministic = report._tldr_deterministic(report._build_tldr_facts(triaged))
         self.assertEqual(deterministic, "")
+
+    def test_rig_update_failure_with_failed_health_still_fails_p1(self):
+        unhealthy = self._healthy()
+        unhealthy["status"] = "failed"
+        rig = self._rig_with(
+            apt={"step": "apt_upgrade", "status": "failed", "error": "apt broke"},
+            health=unhealthy)
+        self.assertEqual(rig["status"], "failed")
+        applied = updates._finish_p1(None, {"steps": [rig]}, progress=lambda data: None)
+        self.assertTrue(applied["phase_failed"])
+
+    def test_rig_apt_retries_a_dropped_transport_then_succeeds(self):
+        dropped = ("Reading package lists...\n",
+                   "Connection to gamingrig-linux closed by remote host.\n", 255)
+        with (
+            patch.object(updates, "_rig_ssh", side_effect=[
+                dropped,                                   # apt update: transport lost
+                ("Linux\n", "", 0),                        # transport re-probe
+                ("Reading package lists...\n", "", 0),     # apt update retried
+                ("2 upgraded, 0 newly installed, 0 to remove.\n", "", 0),
+                ("2 upgraded, 0 newly installed, 0 to remove.\n", "", 0),
+            ]) as ssh,
+            patch.object(updates.time, "sleep") as sleep,
+        ):
+            result = updates._rig_apt_upgrade()
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["upgraded_count"], 2)
+        self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(ssh.call_count, 5)
+        update = result["substeps"][0]
+        self.assertIn("ssh transport failed (exit 255)", update["transport_retries"][0])
+
+    def test_rig_apply_retry_finishes_interrupted_dpkg_first(self):
+        with (
+            patch.object(updates, "_rig_ssh", side_effect=[
+                ("Reading package lists...\n", "", 0),
+                ("1 upgraded, 0 newly installed, 0 to remove.\n", "", 0),
+                ("Unpacking foo ...\n", "", 255),          # apply dropped mid-run
+                ("", "", 0),                               # re-probe
+                ("", "", 0),                               # dpkg --configure -a
+                ("1 upgraded, 0 newly installed, 0 to remove.\n", "", 0),
+            ]) as ssh,
+            patch.object(updates.time, "sleep"),
+        ):
+            result = updates._rig_apt_upgrade()
+        self.assertEqual(result["status"], "ok")
+        configure = ssh.call_args_list[4].args[0]
+        self.assertIn("dpkg", configure)
+        self.assertEqual(configure[-2:], ["--configure", "-a"])
+        self.assertEqual(result["substeps"][2]["before_retry"][0]["status"], "ok")
+
+    def test_rig_transport_failure_is_labelled_after_bounded_retries(self):
+        with (
+            patch.object(updates, "_rig_ssh",
+                         return_value=("Hit:1 http://archive.ubuntu.com noble\n", "", 255)) as ssh,
+            patch.object(updates.time, "sleep") as sleep,
+        ):
+            result = updates._rig_apt_upgrade()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "ssh transport failed (exit 255): connection dropped")
+        retries = len(updates.RIG_SSH_TRANSPORT_RETRY_DELAYS)
+        self.assertEqual(sleep.call_count, retries)
+        # The first attempt, then one probe per retry; a failed probe skips the command.
+        self.assertEqual(ssh.call_count, 1 + retries)
+
+    def test_remote_command_error_puts_stderr_before_stdout(self):
+        with patch.object(updates, "_rig_ssh",
+                          return_value=("Reading package lists...\n", "E: broken\n", 100)):
+            result = updates._rig_command_result("apt_update", ["apt-get", "update"])
+        self.assertTrue(result["error"].startswith("E: broken"))
+
+    def test_rig_ssh_never_shares_a_control_master(self):
+        argv = updates._rig_ssh_command(["true"])
+        options = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-o"]
+        self.assertIn("ControlMaster=no", options)
+        self.assertIn("ControlPath=none", options)
+        self.assertLess(argv.index("ControlPath=none"), argv.index(updates.RIG_SSH_ALIAS))
+
     def test_phase_failure_without_steps_is_visible_to_reports(self):
         applied = {
             "phase": "apply",
@@ -1897,20 +1995,28 @@ class DotfilesP9bTests(unittest.TestCase):
 
 class OpenWebUIUpdateTests(unittest.TestCase):
     NOW = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
-    OLD = "services:\n  open-webui:\n    image: ghcr.io/open-webui/open-webui:0.11.1\n"
+    PIN_OLD = "ghcr.io/open-webui/open-webui:0.11.1@sha256:" + "1" * 64
+    PIN_NEW = "ghcr.io/open-webui/open-webui:0.11.3@sha256:" + "a" * 64
+    OLD = ("services:\n  open-webui:\n    build:\n      context: .\n      args:\n"
+           f"        OPENWEBUI_BASE: {PIN_OLD}\n"
+           "        SECURITY_REFRESH: ${SECURITY_REFRESH:-0}\n"
+           "    image: openwebui-local:current\n")
     STATE = {"integrity": "ok", "missing_tables": [],
              "counts": {"user": 1, "chat": 10, "model": 3}}
+    NO_CALLS = {"compose": [], "sudo": [], "verify": [], "docker": [], "up": []}
 
     def _release(self, published="2026-08-01T00:00:00Z", body=""):
         return {"tag_name": "v0.11.3", "draft": False, "prerelease": False,
                 "published_at": published, "body": body}
 
     def _run(self, tmp, *, verify=(("", {}),), db_state=None, dry_run=False,
-             release=None, pull=None, container_states=None):
+             release=None, pull=None, container_states=None, up=("", "", 0),
+             compose_text=None, local_tags=()):
         """Run the full guarded transaction against fakes; return (result, calls)."""
         compose = Path(tmp) / "docker-compose.yml"
-        compose.write_text(self.OLD)
-        calls = {"compose": [], "sudo": [], "verify": []}
+        compose.write_text(self.OLD if compose_text is None else compose_text)
+        (Path(tmp) / "pip-security.txt").write_text("# pins\n")
+        calls = {key: [] for key in self.NO_CALLS}
 
         def fake_compose(*args, timeout=300):
             calls["compose"].append(args)
@@ -1921,6 +2027,21 @@ class OpenWebUIUpdateTests(unittest.TestCase):
             if args[:2] == ("tar", "-tzf"):
                 return "./\n./webui.db\n./uploads/\n", "", 0
             return "", "", 0
+
+        def fake_docker(*args, timeout=120):
+            calls["docker"].append(args)
+            if args[0] == "inspect":
+                return "sha256:running\n", "", 0
+            if args[:2] == ("image", "ls"):
+                tags = ["current", *local_tags] + [
+                    c[2].split(":", 1)[1] for c in calls["docker"] if c[0] == "tag"
+                    and c[2].startswith("openwebui-local:rollback-")]
+                return "\n".join(tags) + "\n", "", 0
+            return "", "", 0
+
+        def fake_up():
+            calls["up"].append(compose.read_text())
+            return up
 
         verify_results = list(verify)
 
@@ -1938,12 +2059,14 @@ class OpenWebUIUpdateTests(unittest.TestCase):
             patch.object(updates, "_owui_free_space_problem", return_value=""),
             patch.object(updates, "run_capture_ok", return_value=("", "", 0)),
             patch.object(updates, "_docker_pull", side_effect=pull),
-            patch.object(updates, "_owui_image_identity",
-                         return_value=("0.11.3", "ghcr.io/open-webui/open-webui@sha256:ab", "id")),
+            patch.object(updates, "_owui_image_identity", return_value=(
+                "0.11.3", "ghcr.io/open-webui/open-webui@sha256:" + "a" * 64, "id")),
             patch.object(updates, "_owui_sqlite", return_value=("", "", 0)),
             patch.object(updates, "_owui_db_state", return_value=db_state or self.STATE),
             patch.object(updates, "_owui_compose", side_effect=fake_compose),
             patch.object(updates, "_owui_sudo", side_effect=fake_sudo),
+            patch.object(updates, "_owui_docker", side_effect=fake_docker),
+            patch.object(updates, "_owui_up", side_effect=fake_up),
             patch.object(updates, "_owui_verify", side_effect=fake_verify),
         ):
             result = updates._p1_openwebui(dry_run, release=release or self._release())
@@ -1958,13 +2081,48 @@ class OpenWebUIUpdateTests(unittest.TestCase):
         self.assertEqual((result["pre_version"], result["post_version"]), ("0.11.1", "0.11.3"))
         self.assertEqual(result["reason"], "latest stable release")
         self.assertTrue(result["local_mutation"])
-        self.assertIn("open-webui:0.11.3", compose)
-        self.assertIn("open-webui:0.11.1", result["revert"])
+        # The digest the pull resolved replaces the whole tag@digest pin, once.
+        self.assertIn(f"OPENWEBUI_BASE: {self.PIN_NEW}\n", compose)
+        self.assertEqual(compose.count("ghcr.io/open-webui/open-webui:"), 1)
+        self.assertEqual((result["pre_image"], result["post_image"]),
+                         (self.PIN_OLD, self.PIN_NEW))
+        # up.sh built and started the derived image from the new pin.
+        self.assertEqual(len(calls["up"]), 1)
+        self.assertIn(self.PIN_NEW, calls["up"][0])
+        self.assertEqual(calls["compose"], [("stop", "open-webui")])
+        # The running image was tagged for rollback before anything changed.
+        tag = next(c for c in calls["docker"] if c[0] == "tag")
+        self.assertEqual(tag[1], "sha256:running")
+        self.assertEqual(tag[2], result["rollback_image"])
+        self.assertIn(f"docker tag {result['rollback_image']} openwebui-local:current",
+                      result["revert"])
+        self.assertIn("--no-build --force-recreate", result["revert"])
         self.assertEqual(calls["verify"][0][:2], ("0.11.3", "post"))
         self.assertTrue(updates._p1_deploy_step_ok(result))
         self.assertEqual(recorded["status"], "ok")
         archive = next(args for args in calls["sudo"] if "-czpf" in args)
         self.assertIn("--exclude=./cache", archive)
+
+    def test_missing_or_ambiguous_base_pin_skips_without_touching_anything(self):
+        texts = (
+            "services:\n  open-webui:\n    image: ghcr.io/open-webui/open-webui:0.11.1\n",
+            self.OLD + f"# {self.PIN_OLD}\n",
+        )
+        for text in texts:
+            with self.subTest(text=text[-40:]), tempfile.TemporaryDirectory() as tmp:
+                result, calls, compose = self._run(tmp, compose_text=text)
+                self.assertEqual(result["status"], "skipped")
+                self.assertIn("expected exactly one", result["reason"])
+                self.assertEqual(compose, text)
+                self.assertEqual(calls, self.NO_CALLS)
+
+    def test_success_prunes_rollback_images_beyond_the_newest_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, calls, _ = self._run(tmp, local_tags=(
+                "rollback-20261101T040000Z", "rollback-20261120T040000Z", "candidate-x"))
+        removed = [c[2] for c in calls["docker"] if c[:2] == ("image", "rm")]
+        self.assertEqual(removed, ["openwebui-local:rollback-20261101T040000Z"])
+        self.assertEqual(result["pruned_rollback_images"], removed)
 
     GHCR_TIMEOUT = (
         'Error response from daemon: Head "https://ghcr.io/v2/open-webui/open-webui/manifests/0.13.4": '
@@ -1980,7 +2138,7 @@ class OpenWebUIUpdateTests(unittest.TestCase):
                 self.assertEqual(result["status"], "warning")
                 self.assertIn(stderr[-60:], result["error"])
                 self.assertEqual(compose, self.OLD)
-                self.assertEqual(calls, {"compose": [], "sudo": [], "verify": []})
+                self.assertEqual(calls, self.NO_CALLS)
                 p1 = updates._finish_p1(None, {"steps": [result]}, progress=lambda data: None)
                 self.assertEqual(p1["phase_status"], "degraded")
         with tempfile.TemporaryDirectory() as tmp:
@@ -2007,26 +2165,46 @@ class OpenWebUIUpdateTests(unittest.TestCase):
                     updates._docker_pull("img:1", timeout=5)
         self.assertEqual(run.call_count, 1)
 
-    def test_failed_gate_restores_image_pin_and_data(self):
+    def test_failed_gate_restores_pin_image_and_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             result, calls, compose = self._run(tmp, verify=[
                 ("migration/startup errors in logs: alembic failed", {}),
                 ("", {"api_version": "0.11.1"}),
             ])
+            pip = (Path(tmp) / "pip-security.txt").read_text()
         self.assertEqual(result["status"], "rolled_back")
         self.assertEqual(result["post_version"], "0.11.1")
         self.assertIn("alembic failed", result["error"])
         self.assertEqual(compose, self.OLD)
+        self.assertEqual(pip, "# pins\n")
         # The rollback verify ran against the restored pin.
         self.assertEqual(calls["verify"][1][:2], ("0.11.1", "rollback"))
         self.assertEqual(calls["verify"][1][2], self.OLD)
         restore = next(args for args in calls["sudo"] if args[:2] == ("bash", "-c"))
         self.assertEqual(restore[2], updates._OWUI_RESTORE_SCRIPT)
         self.assertTrue(restore[-1].endswith("data-critical.tar.gz"))
-        # quiesce, start target, then the rollback's stop and restart.
-        self.assertEqual(calls["compose"], [("stop", "open-webui"), ("up", "-d"),
-                                            ("stop", "open-webui"), ("up", "-d")])
+        # The saved running image becomes current again; nothing is rebuilt.
+        rollback = result["rollback_image"]
+        self.assertRegex(rollback, r"^openwebui-local:rollback-\d{8}T\d{6}Z$")
+        tags = [c[1:] for c in calls["docker"] if c[0] == "tag"]
+        self.assertEqual(tags, [("sha256:running", rollback),
+                                (rollback, "openwebui-local:current")])
+        self.assertEqual(len(calls["up"]), 1)
+        # quiesce, then the rollback's stop and no-build recreate.
+        self.assertEqual(calls["compose"], [
+            ("stop", "open-webui"), ("stop", "open-webui"),
+            ("up", "-d", "--no-build", "--force-recreate")])
         self.assertEqual(result["step"], "openwebui_update")
+
+    def test_failed_up_sh_build_rolls_back_without_verifying_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, calls, compose = self._run(
+                tmp, up=("", "ERROR: pip check failed", 1),
+                verify=[("", {"api_version": "0.11.1"})])
+        self.assertEqual(result["status"], "rolled_back")
+        self.assertIn("up.sh failed (exit 1): ERROR: pip check failed", result["error"])
+        self.assertEqual(compose, self.OLD)
+        self.assertEqual([v[1] for v in calls["verify"]], ["rollback"])
 
     def test_failed_rollback_is_failed_with_manual_revert(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2052,13 +2230,13 @@ class OpenWebUIUpdateTests(unittest.TestCase):
         self.assertEqual(result["status"], "skipped")
         self.assertTrue(result["reason"].startswith("dry run: would update 0.11.1 -> 0.11.3"))
         self.assertEqual(compose, self.OLD)
-        self.assertEqual(calls, {"compose": [], "sudo": [], "verify": []})
+        self.assertEqual(calls, self.NO_CALLS)
         with tempfile.TemporaryDirectory() as tmp:
             release = {**self._release(), "tag_name": "v0.11.1"}
             result, calls, compose = self._run(tmp, release=release)
         self.assertEqual((result["status"], result["reason"]), ("skipped", "current"))
         self.assertEqual(compose, self.OLD)
-        self.assertEqual(calls, {"compose": [], "sudo": [], "verify": []})
+        self.assertEqual(calls, self.NO_CALLS)
 
     def test_preflight_waits_for_starting_container_to_turn_healthy(self):
         starting = {"status": "running", "health": "starting"}
@@ -2069,7 +2247,7 @@ class OpenWebUIUpdateTests(unittest.TestCase):
                     tmp, container_states=lambda: next(
                         states, {"status": "running", "health": "healthy"}))
         self.assertEqual(result["status"], "ok")
-        self.assertIn("open-webui:0.11.3", compose)
+        self.assertIn(self.PIN_NEW, compose)
         self.assertEqual(
             [c.args for c in sleep.call_args_list[:2]],
             [(updates.OPENWEBUI_PREFLIGHT_POLL,)] * 2)
@@ -2088,7 +2266,7 @@ class OpenWebUIUpdateTests(unittest.TestCase):
         self.assertTrue(result["reason"].startswith(
             "preflight: open-webui is not running+healthy"))
         self.assertEqual(compose, self.OLD)
-        self.assertEqual(calls, {"compose": [], "sudo": [], "verify": []})
+        self.assertEqual(calls, self.NO_CALLS)
         self.assertGreater(sleep.call_count, 1)
         sleep.assert_called_with(updates.OPENWEBUI_PREFLIGHT_POLL)
 
@@ -2106,7 +2284,7 @@ class OpenWebUIUpdateTests(unittest.TestCase):
         self.assertEqual(report._p1_events({"steps": [current]}), [])
 
     def test_previous_image_removed_only_after_health_pass(self):
-        images = {"ghcr.io/open-webui/open-webui:0.11.1": "sha256:old"}
+        images = {self.PIN_OLD: "sha256:old"}
         with tempfile.TemporaryDirectory() as tmp:
             passed, _, _ = self._run(tmp)
         with tempfile.TemporaryDirectory() as tmp:
@@ -3341,6 +3519,43 @@ class EmailTriageTests(unittest.TestCase):
             (Path(tmp) / "rig-maintenance.jsonl").write_bytes(b"\xff\xfe\x00garbage")
             undecodable = report._rig_last_maintained(Path(tmp) / "2026-10-20", "2026-10-20")
         self.assertEqual(undecodable, {"date": None, "days": report.RIG_MAINTENANCE_SCAN_DAYS})
+
+    RIG_DEGRADED = {"step": "gamingrig_maintenance", "status": "degraded",
+                    "failures_contained": True,
+                    "substeps": [{"step": "apt_upgrade", "status": "failed",
+                                  "error": "E: Release file for noble-security is not valid yet"},
+                                 {"step": "health", "status": "ok", "checks": []}]}
+
+    @staticmethod
+    def write_rig_night(root, day, status):
+        (Path(root) / day).mkdir()
+        (Path(root) / day / "01-applied.json").write_text(json.dumps(
+            {"steps": [{"step": "gamingrig_maintenance", "status": status}]}))
+
+    def test_rig_failure_streak_skips_windows_nights_and_stops_at_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write_rig_night(tmp, "2026-10-15", "degraded")
+            self.write_rig_night(tmp, "2026-10-16", "ok")
+            self.write_rig_night(tmp, "2026-10-17", "degraded")
+            self.write_rig_night(tmp, "2026-10-18", "skipped")   # Windows: neither counts nor breaks
+            self.write_rig_night(tmp, "2026-10-19", "failed")
+            streak = report._rig_failure_streak(Path(tmp) / "2026-10-20", "2026-10-20")
+            self.assertEqual(streak, 3)
+            self.write_manual_records(tmp, self.manual_record("2026-10-18"))
+            after_manual = report._rig_failure_streak(Path(tmp) / "2026-10-20", "2026-10-20")
+        self.assertEqual(after_manual, 2)
+
+    def test_contained_rig_failure_escalates_only_after_three_nights_in_a_row(self):
+        def triage(streak):
+            return report._triage({"steps": [self.RIG_DEGRADED]}, {"sections": []},
+                                  {"routes": []}, rig_failure_streak=streak)
+        quiet = triage(2)
+        self.assertEqual(quiet["needs"], [])
+        self.assertTrue(any("retries tomorrow" in w["text"] for w in quiet["watching"]))
+        (needs,) = triage(3)["needs"]
+        self.assertIn("failed 3 nights in a row", needs["text"])
+        self.assertIn("not valid yet", needs["why"])
+        self.assertFalse(any("retries tomorrow" in w["text"] for w in triage(3)["watching"]))
 
     def test_deferred_row_names_the_blocking_pr(self):
         triaged = self.triage(self.route(

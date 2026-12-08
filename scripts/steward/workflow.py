@@ -206,7 +206,28 @@ _PHASE_ARTIFACTS = {
     "dotfiles": "09b-dotfiles.json",
     "public-dotfiles": public_dotfiles.ARTIFACT,
 }
+# Phases that run after P8 sent the report email: their failures are not in it.
+_AFTER_REPORT_PHASES = frozenset({"archive", "dotfiles", "public-dotfiles"})
 
+
+def _mark_unreported_failures(run_dir: Path, phases: list[str]) -> None:
+    """Record post-report failures in 08-sent.json so notify-failure still mails them.
+
+    notify-failure skips its email only for a run whose report went out; a phase
+    that failed after that report is in no email. Unwritable marker: remove it.
+    """
+    marker = run_dir / "08-sent.json"
+    try:
+        data = json.loads(marker.read_text())
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict):
+        return
+    data["unreported_failures"] = phases
+    try:
+        atomic_write_text(marker, json.dumps(data) + "\n")
+    except OSError:
+        marker.unlink(missing_ok=True)
 
 
 def _phase_inputs(
@@ -295,6 +316,9 @@ def _infer_apply_outcome(data: dict[str, Any]) -> None:
                 detail = value.get("error") or value.get("reason") or value.get("step") or status
                 item = f"{path}: {str(detail)[:400]}" if path else str(detail)[:400]
                 (retryable if status in {"failed", "error", "timeout", "started"} else degraded).append(item)
+            if value.get("failures_contained") and status in {
+                    "reverted", "rolled_back", "warning", "degraded"}:
+                return  # same rule as updates._p1_status_packets
             for key in ("steps", "substeps", "checks"):
                 children = value.get(key)
                 if isinstance(children, list):
@@ -770,6 +794,7 @@ def _finish_after_fixes(
             print(f"[cleanup] dependabot restart failed: {error}")
     outcomes = []
     failed = False
+    unreported = []
     for phase in _PHASE_ARTIFACTS:
         record = state.phase_record(phase)
         if not record:
@@ -784,6 +809,10 @@ def _finish_after_fixes(
             f"{phase} {label}: "
             f"{str(record.get('error') or record.get('completion_reason') or 'incomplete')[:240]}"
         )
+        if status == "failed" and phase in _AFTER_REPORT_PHASES:
+            unreported.append(phase)
+    if unreported:
+        _mark_unreported_failures(run_dir, unreported)
     if outcomes:
         print("[maintenance] final outcome: " + "; ".join(outcomes))
     print(f"\nMaintenance {'failed' if failed else 'finished'} in {elapsed:.0f}s")

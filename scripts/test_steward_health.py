@@ -328,5 +328,32 @@ class P3FixMenuTests(unittest.TestCase):
         self.assertEqual(saved["fix_actions"], data["fix_actions"])
 
 
+class OpenWebUIImageCheckTests(unittest.TestCase):
+    COMPOSE = ("services:\n  open-webui:\n    build:\n      args:\n"
+               "        OPENWEBUI_BASE: ghcr.io/open-webui/open-webui:0.13.5@sha256:"
+               + "e" * 64 + "\n    image: openwebui-local:current\n")
+
+    def check(self, label, compose=COMPOSE):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "docker-compose.yml"
+            path.write_text(compose)
+            with (patch.object(health, "OPENWEBUI_COMPOSE", path),
+                  patch.object(health, "run_capture", return_value=label) as run):
+                result = health._openwebui_image_check()
+        self.assertIn("org.opencontainers.image.version", run.call_args.args[0][-1])
+        return result
+
+    def test_derived_image_matches_by_inherited_version_label(self):
+        result = self.check("0.13.5\n")
+        self.assertEqual((result["status"], result["running_version"], result["pin_version"]),
+                         ("ok", "0.13.5", "0.13.5"))
+
+    def test_version_drift_warns_and_a_missing_pin_is_skipped(self):
+        self.assertEqual(self.check("0.13.4")["status"], "warning")
+        result = self.check("0.13.5", compose="services: {}\n")
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("found 0", result["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

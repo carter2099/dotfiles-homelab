@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -453,6 +454,23 @@ class StewardWorkflowArgumentTests(unittest.TestCase):
                 state.phase_record("render")["completion_outcome"], "failed"
             )
             self.assertIn("email send failed", artifact.read_text())
+            self.assertFalse((run_dir / "08-sent.json").exists())
+
+    def test_sent_report_records_the_systemd_invocation_for_notify_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            template = run_dir / "template.html"
+            template.write_text("{{DATE}} {{TLDR}}", encoding="utf-8")
+            with (
+                mock.patch.object(report, "TEMPLATE_PATH", template),
+                mock.patch.object(report, "_build_tldr", return_value="summary"),
+                mock.patch.object(report, "run"),
+                mock.patch.dict(os.environ, {"INVOCATION_ID": "ab" * 16}),
+            ):
+                result = report.phase_8_render_send(run_dir, {"date": "2026-09-01"})
+            marker = json.loads((run_dir / "08-sent.json").read_text())
+            self.assertEqual(marker["invocation_id"], "ab" * 16)
+            self.assertEqual(marker["subject"], result["subject"])
 
     def test_failed_maintenance_returns_nonzero_after_successful_reporting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -497,6 +515,46 @@ class StewardWorkflowArgumentTests(unittest.TestCase):
             self.assertEqual(state.phase_record("resolve")["completion_outcome"], "degraded")
             for phase in ("render", "archive", "dotfiles", "public-dotfiles"):
                 self.assertEqual(state.phase_record(phase)["status"], "succeeded")
+
+    def test_failure_after_the_report_is_flagged_for_notify_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            state = WorkflowState(run_dir, workflow.WORKFLOW_NAME, run_id="test")
+            args = argparse.Namespace(resume=False, dry_run=True)
+            workflow._run_phase(
+                state, phase="apply", artifact=run_dir / "01-applied.json",
+                inputs={"code_hash": "stable"}, args=args,
+                operation=lambda: {"steps": [{"step": "apt_upgrade", "status": "failed"}]},
+            )
+
+            def render(*_args, **_kwargs):
+                (run_dir / "08-email.html").write_text("<p>report</p>", encoding="utf-8")
+                (run_dir / "08-sent.json").write_text(json.dumps(
+                    {"subject": "s", "invocation_id": "ab" * 16}), encoding="utf-8")
+
+            def archive(*_args, **_kwargs):
+                (run_dir / "summary.md").write_text("report\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(workflow, "_phase_inputs", return_value={"code_hash": "stable"}),
+                mock.patch.object(resolver, "phase_7c_resolve",
+                                  return_value={"phase_status": "ok", "items": []}),
+                mock.patch.object(report, "phase_8_render_send", side_effect=render),
+                mock.patch.object(report, "phase_9_archive", side_effect=archive),
+                mock.patch.object(dotfiles, "phase_9b_dotfiles",
+                                  side_effect=RuntimeError("push rejected")),
+                mock.patch.object(public_dotfiles, "phase_9c_public_dotfiles",
+                                  return_value={"status": "dry_run"}),
+            ):
+                exit_code = workflow._finish_after_fixes(
+                    state, args, run_dir, {}, workflow.time.time()
+                )
+
+            self.assertEqual(exit_code, 1)
+            marker = json.loads((run_dir / "08-sent.json").read_text())
+            # P1's failure was in the email; only P9b's is unreported.
+            self.assertEqual(marker["unreported_failures"], ["dotfiles"])
+            self.assertEqual(marker["invocation_id"], "ab" * 16)
 
 
 class HostRebootRecordTests(unittest.TestCase):

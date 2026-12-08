@@ -1513,6 +1513,27 @@ def _distinctive_event_terms_match(story: dict, item: dict, frequency: Any, stor
     )
 
 
+def _shares_named_entity(item: dict, story_text: str) -> bool:
+    """``item``'s title, event or event terms name an entity the story's reported text names.
+
+    Entities are attention_match.entity_tokens (capitalized or alphanumeric
+    words: companies, products, people). Shared category vocabulary alone
+    ("open-weight", "frontier model") never makes two launches one event
+    (12-02/05 AI & Tech: MiniMax M4 was dropped as Amazon's Ergo 1.0 launch).
+    """
+    from news_publish import _event_tokens
+
+    terms = item.get("event_terms")
+    item_text = " ".join([str(item.get("title") or ""), str(item.get("event") or ""),
+                          *(term for term in (terms if isinstance(terms, list) else [])
+                            if isinstance(term, str))])
+
+    def entities(text: str) -> set[str]:
+        return _event_tokens(" ".join(sorted(attention_match.entity_tokens(text))))
+
+    return bool(entities(item_text) & entities(story_text))
+
+
 def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: date) -> bool:
     """True when ``item`` re-reports the event of ``story``, published on an earlier day.
 
@@ -1542,6 +1563,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     Event terms never match a summary sentence that previews a later development
     (a future marker or a date after the story's day) unless every such date is
     also after the candidate's: the story set that event up, it did not report it.
+    The wording tests (news_publish._same_event and the event-terms match)
+    also require a shared named entity (_shares_named_entity).
     """
     from news_publish import _same_event, _story_event_tokens
 
@@ -1563,6 +1586,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
         if (_same_security_incident(story, item, frequency)
                 and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
             return True
+        if not _shares_named_entity(item, story_text):
+            return False
         if not _same_event(story, item, frequency):
             if not _distinctive_event_terms_match(story, item, frequency, story_text):
                 return False

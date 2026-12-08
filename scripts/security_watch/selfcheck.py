@@ -4,8 +4,11 @@ steward's nightly email (contract with ``steward/report.py``):
 ``health_probes``  every component health URL, probed by ``health.probe_url`` exactly as a
                    deploy's health gate does (health_host, no redirects): a probe that cannot
                    pass now would fail the next deploy (action #65, 2026-11-24).
-``unexercised``    (component, playbook) fix paths that never completed successfully: the
-                   first real run of a path is where its untested code runs (also #65).
+``unexercised``    (component, playbook) fix paths that never completed successfully and are
+                   actionable now: the component has an open finding with a fix that path
+                   would take, or the path's last attempt failed/rolled back.  The first real
+                   run of a path is where its untested code runs (also #65); a path with
+                   nothing to fix cannot be exercised, so listing it is noise.
 ``coverage_gaps``  interpreters a container ships outside any OS package with no advisory
                    source and no ``runtime_waivers`` entry (Ruby2Shell went unflagged on the
                    blog for a week because its source-built Ruby was not inventoried).
@@ -23,13 +26,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from security_watch import config, health, model, reach, rubysec, scan
+from security_watch import act, config, health, model, reach, rubysec, scan
 
 INTERVAL = timedelta(hours=1)
 PROBE_BUDGET_SECONDS = 6.0
 KV_KEY = "selfcheck"
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _SUCCESS = ("verified", "done")
+_FAILED = ("failed", "rolled_back", "unverified")
 # Interpreter command -> runtime name used in components.toml `runtimes`.
 _RUNTIME_OF = {"ruby": "ruby", "python3": "python", "node": "node", "php": "php"}
 # The edits repo-pr may take over from release-rebuild (act.selection).
@@ -70,11 +74,22 @@ def fix_paths(spec) -> list[str]:
 
 
 def unexercised(store, specs: dict) -> list[dict]:
-    done = {(a.get("playbook"), a.get("component_id")) for a in store.actions_since(_EPOCH)
-            if a.get("status") in _SUCCESS}
+    # A path is listed only while it never succeeded, so "its last attempt failed" is "an
+    # attempt failed".
+    actions = store.actions_since(_EPOCH)
+    done = {(a.get("playbook"), a.get("component_id")) for a in actions if a.get("status") in _SUCCESS}
+    failed = {(a.get("playbook"), a.get("component_id")) for a in actions if a.get("status") in _FAILED}
+    fixable: set[tuple[str, str]] = set()
+    for f in store.open_findings():
+        spec = specs.get(f.component_id)
+        if spec is not None and f.status == "affected" and f.fix_available:
+            playbook = act.select_playbook(f, spec)
+            if playbook:
+                fixable.add((playbook, spec.id))
     return [{"component": spec.id, "name": _name(spec), "playbook": playbook}
             for spec in specs.values() for playbook in fix_paths(spec)
-            if (playbook, spec.id) not in done]
+            if (playbook, spec.id) not in done
+            and ((playbook, spec.id) in fixable or (playbook, spec.id) in failed)]
 
 
 def coverage_gaps(store, specs: dict) -> list[dict]:

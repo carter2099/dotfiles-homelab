@@ -129,8 +129,16 @@ class NotifyTests(_StoreCase):
         self.assertEqual(bun_item["status"], notify.STATUS_VULNERABLE)
         self.assertTrue(dict(bun_item["sections"])["Next"].startswith(
             "Needs you: there is no automatic fix (alert-only component"))
-        self.assertEqual(dict(items[f"finding:{fresh.key}"]["sections"])["Next"],
-                         f"The automatic fix did not run: no newer FreshRSS release. {notify._RETRY}")
+        fresh_next = dict(items[f"finding:{fresh.key}"]["sections"])["Next"]
+        # "no newer release" holds until upstream ships one: no retry promise, say what Carter can do.
+        self.assertTrue(fresh_next.startswith(
+            "No automatic fix path exists right now: no newer FreshRSS release. Until a newer release ships the "
+            "fixed brotli, nothing the watcher can deploy removes it. What you can do:"), fresh_next)
+        self.assertNotIn("retries", fresh_next)
+        other = notify.urgent_items([fresh], [], self.store, self.policy, self.specs, NOW, act_result=act.ActResult(
+            refused=[model.Refusal("steward-freshrss", "freshrss", "deploy lock busy")]))
+        self.assertEqual(dict(other[0]["sections"])["Next"],
+                         f"The automatic fix did not run: deploy lock busy. {notify._RETRY}")
         entry = assessments.NotAffected("chk", "freshrss", ("CVE-2026-111497",), "brotli is never loaded",
                                         "2026-11-10", ())
         failing = notify.urgent_items([fresh], [], self.store, self.policy, self.specs, NOW,
@@ -180,6 +188,110 @@ class NotifyTests(_StoreCase):
                                     not_affected=passing)
         self.assertFalse(notify.send_urgent(again, store=self.store, policy=self.policy,
                                             now=later + timedelta(minutes=15), send=lambda *a: sent.append(a)))
+
+    def test_confirmation_is_not_resent_when_the_rescan_clock_ran_past_the_tick(self):
+        # 2026-12-06: act's rescan closed the finding at tick+2min; the FIXED email was journaled
+        # at the tick clock, so every later tick saw "sent < resolved_at" and emailed FIXED again.
+        sent = []
+        finding = _finding()
+        self.store.upsert_finding(finding, NOW - timedelta(hours=1))
+        items = notify.urgent_items([self.store.get_finding(finding.key)], [], self.store, self.policy,
+                                    self.specs, NOW - timedelta(hours=1))
+        self.assertTrue(notify.send_urgent(items, store=self.store, policy=self.policy,
+                                           now=NOW - timedelta(hours=1), send=lambda *a: sent.append(a)))
+        self.store.close_missing_findings("freshrss", set(), NOW + timedelta(minutes=2),
+                                          installed={("Debian:13", "brotli"): ["1.1.0-2+deb13u1"]})
+        for tick in (NOW, NOW + timedelta(minutes=15), NOW + timedelta(hours=1)):
+            items = notify.urgent_items([], [], self.store, self.policy, self.specs, tick)
+            notify.send_urgent(items, store=self.store, policy=self.policy, now=tick, send=lambda *a: sent.append(a))
+        self.assertEqual([s[0] for s in sent[1:]], ["Security watch: 1 fixed — FreshRSS reader"])
+
+    def _ffmpeg(self, cve, severity="high", *, kev=False, urgency=model.URGENCY_URGENT, at=NOW):
+        f = dataclasses.replace(_finding(component="open-webui", group=cve, severity=severity, name="ffmpeg",
+                                         version="7:7.1.5-0+deb13u1", urgency=urgency),
+                                kev=kev, zero_wire=[], reasons=[])
+        self.store.upsert_finding(f, at)
+        return self.store.get_finding(f.key)
+
+    def test_siblings_on_one_package_version_share_one_email(self):
+        # 2026-12-06: three "still vulnerable — Open WebUI" emails, one per ffmpeg CVE, as reach
+        # marked them reachable one tick at a time.
+        sent = []
+        a = self._ffmpeg("CVE-2026-1")
+        b = self._ffmpeg("CVE-2026-2", urgency=model.URGENCY_NORMAL)
+        c = self._ffmpeg("CVE-2026-3", "medium", urgency=model.URGENCY_NORMAL)
+
+        def tick(at, findings):
+            items = notify.urgent_items(findings, [], self.store, self.policy, self.specs, at)
+            return items, notify.send_urgent(items, store=self.store, policy=self.policy, now=at,
+                                             send=lambda *x: sent.append(x))
+        self.assertTrue(tick(NOW, [a, b, c])[1])
+        b = self._ffmpeg("CVE-2026-2")
+        items, emailed = tick(NOW + timedelta(minutes=15), [a, b, c])
+        self.assertFalse(emailed)
+        self.assertEqual([i["dedupe"] for i in items], [f"finding:{a.key}"])
+        c = self._ffmpeg("CVE-2026-3", "medium")
+        self.assertFalse(tick(NOW + timedelta(minutes=30), [a, b, c])[1])
+        self.assertEqual(len(sent), 1)
+        lines = notify.open_issues([a, b, c], self.store, self.specs, NOW)
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].endswith("still vulnerable (ffmpeg, CVE-2026-1 and 2 more)"), lines)
+        # Actively exploited or more severe than every emailed sibling: emailed on its own.
+        kev = self._ffmpeg("CVE-2026-4", "low", kev=True)
+        worse = self._ffmpeg("CVE-2026-5", "critical")
+        items, emailed = tick(NOW + timedelta(minutes=45), [a, b, c, kev, worse])
+        self.assertTrue(emailed)
+        self.assertEqual({i["dedupe"] for i in items} - {f"finding:{a.key}"},
+                         {f"finding:{kev.key}", f"finding:{worse.key}"})
+        # Only emailed issues get a follow-up: the folded siblings resolve silently.
+        self.store.close_missing_findings("open-webui", set(), NOW + timedelta(hours=1), installed={})
+        items = notify.urgent_items([], [], self.store, self.policy, self.specs, NOW + timedelta(hours=1))
+        self.assertEqual({i["dedupe"] for i in items},
+                         {f"resolved:{f.key}" for f in (a, kev, worse)})
+
+    def test_siblings_urgent_in_the_same_tick_share_its_email(self):
+        sent = []
+        found = [self._ffmpeg("CVE-2026-1"), self._ffmpeg("CVE-2026-2")]
+        items = notify.urgent_items(found, [], self.store, self.policy, self.specs, NOW)
+        self.assertTrue(notify.send_urgent(items, store=self.store, policy=self.policy, now=NOW,
+                                           send=lambda *x: sent.append(x)))
+        self.assertTrue(sent[0][0].startswith("Security watch: 2 still vulnerable — "))
+
+    def _running_fix(self, finding, started):
+        plan = model.Plan(playbook="repo-pr", component_id=finding.component_id, finding_keys=[finding.key],
+                          target="rack 3.2.7", lock_keys=["app-blog"], steps=[], undo="x")
+        action_id = self.store.start_action(plan, mode="active", status="running", now=started)
+        self.store.update_action(action_id, status="pending", detail="waiting for CI", now=started)
+        return action_id
+
+    def test_a_young_autonomous_fix_holds_the_email_back(self):
+        # 2026-12-06: "fix in progress — Blog" was emailed; the fix verified 45 min later.
+        rack = dataclasses.replace(_finding(component="blog", group="CVE-2026-125111", name="rack",
+                                            version="3.2.6"), kev=False, zero_wire=[], reasons=[])
+        self.store.upsert_finding(rack, NOW)
+        rack = self.store.get_finding(rack.key)
+        action_id = self._running_fix(rack, NOW - timedelta(hours=1))
+        self.assertEqual(notify.urgent_items([rack], [], self.store, self.policy, self.specs, NOW), [])
+        # A fix that verifies: closed and never emailed, so no follow-up either.
+        self.store.update_action(action_id, status="verified", detail="ok", now=NOW + timedelta(minutes=45),
+                                 finished=True)
+        self.store.close_missing_findings("blog", set(), NOW + timedelta(minutes=45), installed={})
+        self.assertEqual(notify.urgent_items([], [], self.store, self.policy, self.specs,
+                                             NOW + timedelta(minutes=45)), [])
+
+    def test_a_stalled_fix_or_an_exploited_flaw_is_emailed_while_in_progress(self):
+        rack = dataclasses.replace(_finding(component="blog", group="CVE-2026-125111", name="rack",
+                                            version="3.2.6"), kev=False, zero_wire=[], reasons=[])
+        self.store.upsert_finding(rack, NOW)
+        rack = self.store.get_finding(rack.key)
+        self._running_fix(rack, NOW - timedelta(hours=7))
+        items = notify.urgent_items([rack], [], self.store, self.policy, self.specs, NOW)
+        self.assertEqual([i["status"] for i in items], [notify.STATUS_IN_PROGRESS])
+        kev = _finding(component="blog", group="CVE-2026-9", name="rack", version="3.2.6")
+        self.store.upsert_finding(kev, NOW)
+        self._running_fix(self.store.get_finding(kev.key), NOW - timedelta(minutes=5))
+        items = notify.urgent_items([self.store.get_finding(kev.key)], [], self.store, self.policy, self.specs, NOW)
+        self.assertEqual([i["dedupe"] for i in items], [f"finding:{kev.key}"])
 
     def test_explainer_writes_the_plain_lines_once_and_failures_fall_back(self):
         calls, sent = [], []

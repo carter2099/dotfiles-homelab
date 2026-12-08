@@ -527,6 +527,16 @@ OPENWEBUI_SERVICE = "open-webui"   # compose service and container name
 OPENWEBUI_DATA = Path("/var/lib/docker/volumes/open-webui_open-webui/_data")
 OPENWEBUI_URL = "http://127.0.0.1:48100"
 OPENWEBUI_RECOVERY_ROOT = HOME / "backups" / "open-webui-upgrades"
+# The container runs the local derived image (~/open-webui/Dockerfile): the
+# upstream base pinned as build arg OPENWEBUI_BASE (exactly one tag@digest in
+# docker-compose.yml) plus a Debian/PyPI security layer that ~/open-webui/up.sh
+# builds.  Rollback retags the running image saved as rollback-<stamp>, the
+# convention security-watch's refresh shares.
+OPENWEBUI_PIN_RE = re.compile(
+    re.escape(OPENWEBUI_IMAGE) + r":(\d+\.\d+\.\d+)@(sha256:[0-9a-f]{64})")
+OPENWEBUI_LOCAL_IMAGE = "openwebui-local"
+OPENWEBUI_UP_TIMEOUT = 1800       # base pull + apt/pip layer build + 300 s health wait
+OPENWEBUI_ROLLBACK_KEEP = 2
 # Core tables whose row counts must never drop across an update.  A missing
 # required table means the baseline cannot be trusted, so the update skips.
 OPENWEBUI_REQUIRED_TABLES = (
@@ -741,15 +751,58 @@ def _owui_verify(expected_version, baseline_counts, recovery, label):
     return "", evidence
 
 
+def _owui_docker(*args, timeout=120):
+    return run_capture_ok(["docker", *args], timeout=timeout)
+
+
+def _owui_up():
+    """Build the derived image from the current pin and start it (``up.sh``)."""
+    up = OPENWEBUI_COMPOSE.parent / "up.sh"
+    return run_capture_ok(["bash", str(up)], cwd=str(up.parent),
+                          timeout=OPENWEBUI_UP_TIMEOUT)
+
+
+def _owui_rollback_ref(stamp):
+    return f"{OPENWEBUI_LOCAL_IMAGE}:rollback-{stamp}"
+
+
+def _owui_tag_running_image(stamp):
+    """Tag the running container's image as rollback-<stamp>: (ref, error)."""
+    out, err, code = _owui_docker("inspect", "--format", "{{.Image}}", OPENWEBUI_SERVICE)
+    image_id = out.strip()
+    if code != 0 or not image_id.startswith("sha256:"):
+        return "", f"could not read the running image: {(err or out).strip()[-200:]}"
+    ref = _owui_rollback_ref(stamp)
+    out, err, code = _owui_docker("tag", image_id, ref)
+    if code != 0:
+        return "", f"could not tag the running image as {ref}: {(err or out).strip()[-200:]}"
+    return ref, ""
+
+
+def _owui_prune_rollback_tags(keep=OPENWEBUI_ROLLBACK_KEEP):
+    """Remove rollback-<stamp> tags older than the newest ``keep``; return removed refs."""
+    out, _, code = _owui_docker("image", "ls", OPENWEBUI_LOCAL_IMAGE, "--format", "{{.Tag}}")
+    if code != 0:
+        return []
+    stamps = sorted(tag.removeprefix("rollback-") for tag in out.split()
+                    if re.fullmatch(r"rollback-\d{8}T\d{6}Z", tag))
+    removed = []
+    for stamp in stamps[:-keep] if keep else stamps:
+        ref = _owui_rollback_ref(stamp)
+        if _owui_docker("image", "rm", ref)[2] == 0:
+            removed.append(ref)
+    return removed
+
+
 def _owui_restart_unchanged(current_tag, baseline_counts, recovery):
     """Snapshot-gate failure: start the untouched old container and verify it."""
-    _owui_compose("up", "-d")
+    _owui_compose("up", "-d", "--no-build")
     gate, evidence = _owui_verify(current_tag, baseline_counts or {}, recovery, "restart")
     return gate, evidence
 
 
-def _owui_rollback(compose_text, current_tag, baseline_counts, recovery):
-    """Restore the previous pin and the verified pre-update data, then re-verify."""
+def _owui_rollback(compose_text, current_tag, baseline_counts, recovery, rollback_ref):
+    """Restore the previous pin, image and verified pre-update data, then re-verify."""
     steps = {}
     out, err, code = _owui_compose("stop", OPENWEBUI_SERVICE)
     steps["stop"] = code
@@ -758,6 +811,9 @@ def _owui_rollback(compose_text, current_tag, baseline_counts, recovery):
         return (f"could not stop the target container: {(err or out).strip()[-300:]}",
                 {"steps": steps})
     OPENWEBUI_COMPOSE.write_text(compose_text)
+    pip_pre = recovery / "pip-security.txt.pre"
+    if pip_pre.exists():
+        (OPENWEBUI_COMPOSE.parent / "pip-security.txt").write_bytes(pip_pre.read_bytes())
     # Same filesystem as the volume but outside _data, so the failed state
     # keeps its root ownership and never lands in the served directory.
     aside = OPENWEBUI_DATA.parent / (
@@ -769,24 +825,32 @@ def _owui_rollback(compose_text, current_tag, baseline_counts, recovery):
     if code != 0:
         return (f"data restore failed: {(err or out).strip()[-300:]}",
                 {"steps": steps, "failed_state": str(aside)})
-    steps["up"] = _owui_compose("up", "-d")[2]
+    out, err, code = _owui_docker("tag", rollback_ref, f"{OPENWEBUI_LOCAL_IMAGE}:current")
+    steps["retag"] = code
+    if code != 0:
+        return (f"could not retag {rollback_ref} as current: {(err or out).strip()[-300:]}",
+                {"steps": steps, "failed_state": str(aside)})
+    steps["up"] = _owui_compose("up", "-d", "--no-build", "--force-recreate")[2]
     gate, evidence = _owui_verify(current_tag, baseline_counts, recovery, "rollback")
     evidence.update({"steps": steps, "failed_state": str(aside)})
     return gate, evidence
 
 
 def _owui_prepare_recovery(current_tag, target_tag):
+    """(recovery dir, stamp): the stamp also names the rollback image tag."""
     OPENWEBUI_RECOVERY_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     recovery = OPENWEBUI_RECOVERY_ROOT / f"{stamp}-{current_tag}-to-{target_tag}"
     recovery.mkdir(mode=0o700)
     for source, name in ((OPENWEBUI_COMPOSE, "docker-compose.yml.pre"),
-                         (OPENWEBUI_COMPOSE.parent / ".env", ".env.pre")):
+                         (OPENWEBUI_COMPOSE.parent / ".env", ".env.pre"),
+                         (OPENWEBUI_COMPOSE.parent / "pip-security.txt",
+                          "pip-security.txt.pre")):
         if source.exists():
             fd = os.open(recovery / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(source.read_bytes())
-    return recovery
+    return recovery, stamp
 
 
 def _owui_free_space_problem(recovery_root):
@@ -804,8 +868,8 @@ def _owui_free_space_problem(recovery_root):
 
 
 def _owui_transaction(current_tag, target_tag, compose_text, common):
-    """Snapshot, pin, start, gate; roll back image and data on any failed gate."""
-    image_old = f"{OPENWEBUI_IMAGE}:{current_tag}"
+    """Snapshot, pin, build+start, gate; roll back image and data on any failed gate."""
+    pin_old = OPENWEBUI_PIN_RE.search(compose_text).group(0)
     image_new = f"{OPENWEBUI_IMAGE}:{target_tag}"
     compose_path = str(OPENWEBUI_COMPOSE).replace(str(HOME), "~", 1)
 
@@ -839,11 +903,11 @@ def _owui_transaction(current_tag, target_tag, compose_text, common):
     if label != target_tag or not digest:
         return {**common, "status": "failed",
                 "error": f"image identity mismatch: label={label!r} digest={digest!r}"}
-    _, pre_digest, _ = _owui_image_identity(image_old)
+    pin_new = f"{image_new}@{digest.split('@', 1)[1]}"
     common.update({"target_digest": digest, "target_image_id": image_id,
-                   "pre_digest": pre_digest})
+                   "pre_digest": f"{OPENWEBUI_IMAGE}@{pin_old.split('@', 1)[1]}"})
 
-    recovery = _owui_prepare_recovery(current_tag, target_tag)
+    recovery, stamp = _owui_prepare_recovery(current_tag, target_tag)
     common["recovery_dir"] = str(recovery)
     live_db = OPENWEBUI_DATA / "webui.db"
 
@@ -854,6 +918,12 @@ def _owui_transaction(current_tag, target_tag, compose_text, common):
     problem = _owui_baseline_problem(online)
     if problem:
         return skip(f"baseline: {problem}")
+
+    # The running derived image is the rollback target; tag it before any change.
+    rollback_ref, problem = _owui_tag_running_image(stamp)
+    if problem:
+        return skip(f"preflight: {problem}")
+    common["rollback_image"] = rollback_ref
 
     # Quiesce, then offline snapshot and non-cache archive.
     out, err, code = _owui_compose("stop", OPENWEBUI_SERVICE)
@@ -920,13 +990,14 @@ def _owui_transaction(current_tag, target_tag, compose_text, common):
     baseline = offline["counts"]
     common["counts_before"] = baseline
 
-    # Change the managed pin (P9b commits it later) and start the target.
-    # Any exception from here on is a failed gate, never a half-applied update.
+    # Change the managed pin (P9b commits it later), then build the derived
+    # image on the new base and start it (up.sh).  Any exception from here on
+    # is a failed gate, never a half-applied update.
     evidence = {}
     try:
-        OPENWEBUI_COMPOSE.write_text(compose_text.replace(image_old, image_new, 1))
-        out, err, code = _owui_compose("up", "-d")
-        gate = (f"docker compose up -d failed: {(err or out).strip()[-200:]}"
+        OPENWEBUI_COMPOSE.write_text(compose_text.replace(pin_old, pin_new, 1))
+        out, err, code = _owui_up()
+        gate = (f"up.sh failed (exit {code}): {_p1_output_text(err or out).strip()[-300:]}"
                 if code != 0 else "")
         if not gate:
             gate, evidence = _owui_verify(target_tag, baseline, recovery, "post")
@@ -935,19 +1006,22 @@ def _owui_transaction(current_tag, target_tag, compose_text, common):
     if not gate:
         result = {
             **common, "status": "ok", "post_version": target_tag,
-            "pre_image": image_old, "post_image": image_new,
+            "pre_image": pin_old, "post_image": pin_new,
             "local_mutation": True,
             "counts_after": evidence.get("db", {}).get("counts", {}),
             "revert": (
-                f"sed -i 's|{image_new}|{image_old}|' {compose_path} && "
-                f"docker compose -f {compose_path} up -d  # if the {target_tag} "
-                f"schema must be undone too, restore {recovery}/data-critical.tar.gz "
-                "per /update-openweb-ui step 7"),
+                f"cp {recovery}/docker-compose.yml.pre {compose_path} && "
+                f"docker tag {rollback_ref} {OPENWEBUI_LOCAL_IMAGE}:current && "
+                f"docker compose -f {compose_path} up -d --no-build --force-recreate"
+                f"  # back to {current_tag}; if the {target_tag} schema must be undone "
+                f"too, restore {recovery}/data-critical.tar.gz per /update-openweb-ui step 7"),
+            "pruned_rollback_images": _owui_prune_rollback_tags(),
         }
         return _owui_finalize(recovery, result)
 
     print(f"    open-webui gate failed ({gate}); rolling back to {current_tag}")
-    rollback_gate, rollback = _owui_rollback(compose_text, current_tag, baseline, recovery)
+    rollback_gate, rollback = _owui_rollback(
+        compose_text, current_tag, baseline, recovery, rollback_ref)
     result = {
         **common,
         "status": "failed" if rollback_gate else "rolled_back",
@@ -956,12 +1030,16 @@ def _owui_transaction(current_tag, target_tag, compose_text, common):
         "failed_gate": gate,
         "error": (f"{target_tag} failed gate: {gate}; "
                   + (f"ROLLBACK FAILED: {rollback_gate}" if rollback_gate
-                     else f"image pin and data restored to {current_tag} and verified")),
+                     else f"image pin, image and data restored to {current_tag} and verified")),
         "rollback": {k: v for k, v in rollback.items() if k != "db"},
         "revert": None if not rollback_gate else (
-            f"restore {recovery}/docker-compose.yml.pre and "
-            f"{recovery}/data-critical.tar.gz per /update-openweb-ui step 7"),
+            f"restore {recovery}/docker-compose.yml.pre, `docker tag {rollback_ref} "
+            f"{OPENWEBUI_LOCAL_IMAGE}:current`, `docker compose up -d --no-build "
+            f"--force-recreate`, and {recovery}/data-critical.tar.gz per "
+            "/update-openweb-ui step 7"),
     }
+    if not rollback_gate:
+        result["pruned_rollback_images"] = _owui_prune_rollback_tags()
     return _owui_finalize(recovery, result)
 
 
@@ -982,14 +1060,14 @@ def _p1_openwebui(dry_run=False, *, release=None):
                 "reason": f"compose file not found: {OPENWEBUI_COMPOSE}"}
 
     compose_text = OPENWEBUI_COMPOSE.read_text()
-    current_m = re.search(
-        re.escape(OPENWEBUI_IMAGE) + r":([^\s\"'@]+)", compose_text)
-    current_tag = current_m.group(1) if current_m else ""
+    pins = OPENWEBUI_PIN_RE.findall(compose_text)
+    current_tag = pins[0][0] if len(pins) == 1 else ""
     base = {"step": step, "pre_version": current_tag, "post_version": current_tag,
             "local_mutation": False, "revert": None}
-    if not _semver(current_tag):
+    if len(pins) != 1:
         return {**base, "status": "skipped",
-                "reason": f"could not parse an exact semver pin: {current_tag!r}"}
+                "reason": f"expected exactly one {OPENWEBUI_IMAGE}:<X.Y.Z>@sha256 base pin "
+                          f"in {OPENWEBUI_COMPOSE}, found {len(pins)}"}
 
     if release is None:
         try:
@@ -1514,11 +1592,18 @@ _P1_DEGRADED_STATUSES = frozenset({"reverted", "rolled_back", "warning", "degrad
 
 
 def _p1_status_packets(value, path=""):
-    """Yield bounded status packets, including nested remote substeps."""
+    """Yield bounded status packets, including nested remote substeps.
+
+    A packet marked ``failures_contained`` (a degraded rig whose update substeps
+    failed while it stayed healthy) already classifies its children, so they are
+    not counted again.
+    """
     if isinstance(value, dict):
         status = str(value.get("status") or "").strip().lower()
         if status in _P1_RETRYABLE_STATUSES | _P1_DEGRADED_STATUSES:
             yield path, value
+        if value.get("failures_contained") and status in _P1_DEGRADED_STATUSES:
+            return
         for key in ("steps", "substeps", "checks"):
             children = value.get(key)
             if isinstance(children, list):
@@ -2010,7 +2095,11 @@ def _rig_ssh_command(remote_args):
     The host key is intentionally checked by the user's SSH configuration.
     ``BatchMode`` makes unknown/mismatched keys fail closed instead of asking
     the unattended timer to accept one.  Every command also has both an SSH
-    connection bound and a subprocess timeout.
+    connection bound and a subprocess timeout.  Connection sharing is off:
+    a ControlMaster spawned by another unit (security-watch's oneshot on
+    2026-12-06) dies with that unit's cgroup and takes every multiplexed
+    session with it (exit 255), so each steward command owns its connection
+    (the same flags as llm-proxy and rig-dashboard).
     """
     if isinstance(remote_args, (str, bytes)):
         raise TypeError("remote_args must be a sequence, not a command string")
@@ -2019,6 +2108,8 @@ def _rig_ssh_command(remote_args):
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={max(1, int(RIG_SSH_CONNECT_TIMEOUT))}",
         "-o", "ConnectionAttempts=1",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
         "-o", "ServerAliveInterval=5",
         "-o", "ServerAliveCountMax=2",
         "-o", "StrictHostKeyChecking=yes",
@@ -2040,6 +2131,20 @@ def _rig_tail(stdout="", stderr="", limit=700):
     """Keep remote command evidence bounded in JSON/email artifacts."""
     detail = "\n".join(part for part in (stdout or "", stderr or "") if part)
     return detail[-limit:]
+
+
+# ssh itself exits 255 when the transport fails (connect, drop, killed
+# multiplex master); remote commands do not use 255.
+RIG_SSH_TRANSPORT_EXIT = 255
+RIG_SSH_TRANSPORT_RETRY_DELAYS = (5, 20)   # seconds before each retry
+
+
+def _rig_command_error(stdout, stderr, code):
+    """Failure text with the evidence that names the cause first."""
+    if code == RIG_SSH_TRANSPORT_EXIT:
+        tail = (stderr or "").strip()[-300:]
+        return f"ssh transport failed (exit 255): {tail or 'connection dropped'}"
+    return _rig_tail(stderr, stdout) or f"exit {code}"
 
 
 def _rig_command_result(step, remote_args, timeout=RIG_SSH_COMMAND_TIMEOUT,
@@ -2066,8 +2171,59 @@ def _rig_command_result(step, remote_args, timeout=RIG_SSH_COMMAND_TIMEOUT,
         result["_full_stdout"] = stdout or ""
         result["_full_stderr"] = stderr or ""
     if code != 0:
-        result["error"] = _rig_tail(stdout, stderr) or f"exit {code}"
+        result["error"] = _rig_command_error(stdout, stderr, code)
     return result
+
+
+def _rig_retrying_result(step, remote_args, timeout=RIG_SSH_COMMAND_TIMEOUT,
+                         capture_full=False, before_retry=None):
+    """``_rig_command_result`` for an idempotent step, retried after a dropped transport.
+
+    Only exit 255 (ssh's own failure) is retried, at most
+    ``len(RIG_SSH_TRANSPORT_RETRY_DELAYS)`` times; each retry first re-probes the
+    transport and, when given, runs ``before_retry`` (e.g. finish an interrupted
+    dpkg run).  A remote command's own failure is returned at once.
+    """
+    result = _rig_command_result(step, remote_args, timeout=timeout,
+                                 capture_full=capture_full)
+    retries = []
+    for delay in RIG_SSH_TRANSPORT_RETRY_DELAYS:
+        if result.get("exit_code") != RIG_SSH_TRANSPORT_EXIT:
+            break
+        retries.append(result.get("error", ""))
+        time.sleep(delay)
+        _, probe_err, probe_code = _rig_ssh(["true"], timeout=RIG_SSH_CONNECT_TIMEOUT)
+        if probe_code != 0:
+            result["error"] = _rig_command_error("", probe_err, probe_code)
+            continue
+        if before_retry is not None:
+            prep = before_retry()
+            if prep.get("exit_code") == RIG_SSH_TRANSPORT_EXIT:
+                result["error"] = prep.get("error", result.get("error"))
+                continue
+            result.setdefault("before_retry", []).append(
+                {key: prep[key] for key in ("step", "status", "exit_code", "error")
+                 if key in prep})
+        prior = result.get("before_retry")
+        result = _rig_command_result(step, remote_args, timeout=timeout,
+                                     capture_full=capture_full)
+        if prior:
+            result["before_retry"] = prior
+    if retries:
+        result["transport_retries"] = [str(item)[:300] for item in retries]
+    return result
+
+
+def _rig_dpkg_configure():
+    """Finish a dpkg run an earlier dropped apply left half-configured."""
+    return _rig_command_result(
+        "dpkg_configure",
+        [
+            "sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive",
+            "dpkg", "--force-confdef", "--force-confold", "--configure", "-a",
+        ],
+        timeout=RIG_APT_TIMEOUT,
+    )
 
 
 _RIG_HOST_KEY_PATTERNS = (
@@ -2227,11 +2383,11 @@ def _rig_apt_upgrade():
     keeps such upgrades back for good: a new kernel's NVIDIA module package
     (the rig booted GPU-less on 2026-09-25) and the split linux-firmware.
     """
-    update = _rig_command_result(
+    update = _rig_retrying_result(
         "apt_update",
         [
             "sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive",
-            "apt-get", "update",
+            "apt-get", "-o", "DPkg::Lock::Timeout=300", "update",
         ],
         timeout=RIG_APT_TIMEOUT,
     )
@@ -2249,8 +2405,10 @@ def _rig_apt_upgrade():
             "error": update.get("error", "apt update failed"),
         }
 
-    plan = _rig_command_result(
-        "apt_upgrade_plan", ["apt-get", "--simulate", "--with-new-pkgs", "upgrade"],
+    plan = _rig_retrying_result(
+        "apt_upgrade_plan",
+        ["apt-get", "-o", "DPkg::Lock::Timeout=300", "--simulate", "--with-new-pkgs",
+         "upgrade"],
         timeout=RIG_APT_TIMEOUT,
         capture_full=True,
     )
@@ -2277,7 +2435,7 @@ def _rig_apt_upgrade():
             "error": plan["error"],
         }
 
-    upgrade = _rig_command_result(
+    upgrade = _rig_retrying_result(
         "apt_upgrade_apply",
         [
             "sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive",
@@ -2290,6 +2448,8 @@ def _rig_apt_upgrade():
         ],
         timeout=RIG_APT_TIMEOUT,
         capture_full=True,
+        # A dropped apply may have left dpkg half-configured.
+        before_retry=_rig_dpkg_configure,
     )
     # Parse the complete apply response before discarding the private capture.
     # Only bounded tails remain in the artifact/substep.
@@ -2891,6 +3051,28 @@ def _rig_has_failure(value):
     return False
 
 
+# Rig update steps whose failure leaves the rig as it was: when the rig's health
+# gate still passes and no reboot gate failed, the rig is `degraded` (Watching,
+# retried next night), not a failed P1.  A failed health/reboot gate stays failed.
+_RIG_DEGRADABLE_STEPS = frozenset({"apt_upgrade", "herdr_update", "omp_update"})
+_RIG_HEALTH_GATES = frozenset({"health", "post_reboot_health"})
+
+
+def _rig_outcome(substeps):
+    """``ok``, ``degraded`` (only update steps failed, rig healthy) or ``failed``."""
+    failed = [sub for sub in substeps if _rig_has_failure(sub)]
+    if not failed:
+        return "ok"
+    healthy = any(
+        isinstance(sub, dict) and sub.get("step") in _RIG_HEALTH_GATES
+        and sub.get("status") in ("ok", "warning")
+        for sub in substeps
+    )
+    if healthy and all(sub.get("step") in _RIG_DEGRADABLE_STEPS for sub in failed):
+        return "degraded"
+    return "failed"
+
+
 def _p1_gamingrig_maintenance(dry_run=False):
     """Maintain gamingrig-linux without waking it or switching its operating system."""
     result = {
@@ -2970,16 +3152,20 @@ def _p1_gamingrig_maintenance(dry_run=False):
         result["rebooted"] = (
             result["reboot_requested"] and result["new_boot_observed"]
         )
-        result["status"] = (
-            "failed" if _rig_has_failure(result["substeps"]) else "ok"
-        )
-        if result["status"] == "failed":
+        result["status"] = _rig_outcome(result["substeps"])
+        if result["status"] != "ok":
             failures = [
                 sub.get("error", sub.get("reason", sub.get("step", "failure")))
                 for sub in result["substeps"]
                 if _rig_has_failure(sub)
             ]
             result["error"] = "; ".join(str(item) for item in failures)
+        if result["status"] == "degraded":
+            # The failed substeps are this packet's evidence; P1 counts the packet
+            # once as degraded instead of each nested failure as retryable.
+            result["failures_contained"] = True
+            result["reason"] = ("rig update step failed while the rig stayed healthy; "
+                                "retries tomorrow")
         return result
     except Exception as exc:
         # A malformed local invocation must still leave the rest of P1 alive.

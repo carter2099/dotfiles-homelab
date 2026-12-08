@@ -4,7 +4,7 @@ Each playbook fixes one kind of component through its existing owner:
 
     apt-security        host/runtime apt packages (host lock)
     steward-freshrss    steward P1 FreshRSS image pin bump, else a Debian refresh of the derived image
-    steward-openwebui   steward P1 guarded Open WebUI update
+    steward-openwebui   steward P1 guarded Open WebUI update, else a Debian + same-line PyPI refresh of the derived image
     steward-searxng     steward P1 SearXNG image pin bump (maturity override)
     steward-omp         steward P1 omp self-update
     steward-herdr       steward P1 herdr self-update
@@ -521,18 +521,84 @@ def _image_plan(pb: _Base, spec, findings, *, target: str, image: str, current: 
 
 _COMPOSE_IMAGE = re.compile(r"^[ \t]*image:[ \t]*(?P<ref>[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+)[ \t]*$", re.M)
 BUILD_TIMEOUT = 1800
+ROLLBACK_KEEP = 2            # rollback-<stamp> tags kept per local derived image after a healthy refresh
+
+
+def _derived_refresh_plan(pb: _Base, spec, ctx, findings: list[Finding], *, compose: Path, text: str,
+                          current: str, base_arg: str, up: str, target: str, still: str,
+                          files: dict[str, list[str]] | None = None, left: list[Finding] = ()):
+    """Plan a refresh of a local derived image (``base_arg`` build arg pinning the upstream
+    base, one local ``image:`` tag, SECURITY_REFRESH-keyed package layers) for ``findings``.
+
+    ``files`` = {path: [current text, new text]} of build-context files the refresh rewrites
+    (Open WebUI's pip-security.txt); ``left`` = findings a refresh cannot fix, which stay open."""
+    images = [m.group("ref") for m in _COMPOSE_IMAGE.finditer(text)]
+    if f"{base_arg}:" not in text or len(images) != 1:
+        return pb.refusal(spec.id, f"{still}; {compose} is not the derived build "
+                                   f"(build arg {base_arg} + one local `image:` tag)")
+    local = images[0]
+    repo = local.rsplit(":", 1)[0]
+    stamp = ctx.now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    workdir = compose.parent
+    rollback = f"{repo}:rollback-{stamp}"
+    candidate = f"{repo}:candidate-{stamp}"
+    recreate = "docker compose up -d --no-build --force-recreate"
+    names = ", ".join(Path(p).name for p in files or {})
+    undo = f"docker tag {rollback} {local}"
+    if files:
+        undo += f" && restore {names} from this action's plan state (files: [old, new] text)"
+    undo += f" && cd {shlex.quote(str(workdir))} && {recreate}"
+    container = str(spec.get("container", "") or spec.id)
+    steps = [f"docker build {candidate} from the pinned base with SECURITY_REFRESH={stamp}"
+             + (f" and the new {names}" if files else ""),
+             _verify_step(findings, candidate),
+             f"tag the running image as {rollback}",
+             *(f"write {path}" for path in files or {}),
+             f"SECURITY_REFRESH={stamp} {up} under deploy lock {spec.lock}",
+             "health check " + (", ".join(spec.health) or "(none)"),
+             f"on failure {f'restore {names}, ' if files else ''}retag {rollback} as {local} and {recreate}",
+             "rescan the component"]
+    if left:
+        steps.append(f"left open (no derived-refresh fix): {_pkgs_text(list(left))}")
+    state = {"refresh": stamp, "current": current, "local": local, "candidate": candidate,
+             "rollback": rollback, "compose": str(compose), "up": up, "container": container}
+    if files:
+        state["files"] = {str(p): list(v) for p, v in files.items()}
+    return Plan(
+        playbook=pb.id, component_id=spec.id, finding_keys=[f.key for f in findings],
+        target=target, lock_keys=[spec.lock], steps=steps,
+        # Debian security updates from the distro archive (like repo-pr base-refresh) and same-line
+        # PyPI patches (like repo-pr pip-pin) gated by `pip check`, OSV and health: not a new
+        # upstream image, so exempt from the 72 h / two-source rule.
+        undo=undo, release_published=None, fixed_version=_fix_hint(_most_urgent(findings)),
+        state=state,
+    )
+
+
+def _prune_rollbacks(ctx, local: str) -> None:
+    """Drop all but the newest ROLLBACK_KEEP ``<repo>:rollback-<stamp>`` tags (best effort)."""
+    repo = local.rsplit(":", 1)[0]
+    proc = _run(ctx, ["docker", "images", "--format", "{{.Tag}}", repo], timeout=60)
+    if proc.returncode != 0:
+        return
+    tags = sorted({t.strip() for t in (proc.stdout or "").splitlines() if t.strip().startswith("rollback-")})
+    for tag in tags[:-ROLLBACK_KEEP]:
+        _run(ctx, ["docker", "image", "rm", f"{repo}:{tag}"], timeout=120)
 
 
 def _apply_derived_refresh(pb: _Base, plan: Plan, spec, ctx, track: _Track, *, base: str, base_arg: str,
                            up: list[str], pin: tuple[str, str] | None = None) -> Outcome:
-    """Rebuild a local derived image (``base`` plus a package-upgrade layer keyed by
+    """Rebuild a local derived image (``base`` plus package-upgrade layers keyed by
     SECURITY_REFRESH) and switch the service to it.
 
     The candidate ``plan.state['candidate']`` is built and verified against OSV before
-    anything changes.  Then the running image is tagged ``rollback``, the compose base pin
-    is rewritten when ``pin`` = (old line, new line), and ``up`` runs with the new stamp.
-    On failure the compose file is restored, the rollback image is retagged as ``local``
-    and the service is recreated without a build.
+    anything changes; with ``plan.state['files']`` it is built from a temporary context
+    holding the Dockerfile and those files' new text (the Dockerfile may COPY only them).
+    Then the running image is tagged ``rollback``, the compose base pin is rewritten when
+    ``pin`` = (old line, new line), the files are written, and ``up`` runs with the new
+    stamp.  On failure the compose file and the files are restored, the rollback image is
+    retagged as ``local`` and the service is recreated without a build.  A healthy refresh
+    prunes old rollback tags.
     """
     st = plan.state
     compose = Path(st["compose"])
@@ -550,10 +616,25 @@ def _apply_derived_refresh(pb: _Base, plan: Plan, spec, ctx, track: _Track, *, b
                             touched=False)
         lines[index] = pin[1] + lines[index][len(lines[index].rstrip("\r\n")):]
         updated = "".join(lines)
+    files = {Path(p): (old, new) for p, (old, new) in (st.get("files") or {}).items()}
+    for path, (old, _) in files.items():
+        try:
+            now_text = path.read_text()
+        except OSError as exc:
+            return _outcome("refused", f"cannot read {path}: {exc}", touched=False)
+        if now_text != old:
+            return _outcome("refused", f"{path} changed since the plan", touched=False)
     stamp, candidate = st["refresh"], st["candidate"]
-    proc = _run_group(ctx, ["docker", "build", "--build-arg", f"{base_arg}={base}",
-                            "--build-arg", f"SECURITY_REFRESH={stamp}", "-t", candidate, workdir],
-                      timeout=BUILD_TIMEOUT)
+    with tempfile.TemporaryDirectory(prefix="security-watch-build-") as tmp:
+        context = workdir
+        if files:
+            context = tmp
+            shutil.copy2(Path(workdir) / "Dockerfile", Path(tmp) / "Dockerfile")
+            for path, (_, new) in files.items():
+                (Path(tmp) / path.name).write_text(new)
+        proc = _run_group(ctx, ["docker", "build", "--build-arg", f"{base_arg}={base}",
+                                "--build-arg", f"SECURITY_REFRESH={stamp}", "-t", candidate, context],
+                          timeout=BUILD_TIMEOUT)
     if proc.returncode != 0:
         return _outcome("refused", f"candidate build failed (exit {proc.returncode}): {_tail(proc, 300)}",
                         touched=False)
@@ -574,11 +655,14 @@ def _apply_derived_refresh(pb: _Base, plan: Plan, spec, ctx, track: _Track, *, b
         track.touched, track.undo = True, plan.undo
         if updated != original:
             _write_text_atomic(compose, updated)
+        for path, (_, new) in files.items():
+            _write_text_atomic(path, new)
         proc = _run_group(ctx, up, timeout=BUILD_TIMEOUT, cwd=workdir,
                           env={**os.environ, "SECURITY_REFRESH": stamp})
         if proc.returncode == 0:
             healthy, health = pb.health(spec)
             if healthy:
+                _prune_rollbacks(ctx, st["local"])
                 return check.stamp(_outcome(
                     "done", f"rebuilt {st['local']} with SECURITY_REFRESH={stamp} on {base}; healthy ({health})",
                     touched=True, undo=plan.undo))
@@ -587,6 +671,8 @@ def _apply_derived_refresh(pb: _Base, plan: Plan, spec, ctx, track: _Track, *, b
             reason = f"{' '.join(up)} exited {proc.returncode}: {_tail(proc, 300)}"
         if updated != original:
             _write_text_atomic(compose, original)
+        for path, (old, _) in files.items():
+            _write_text_atomic(path, old)
         tagged = _run(ctx, ["docker", "tag", st["rollback"], st["local"]], timeout=60)
         again = _run_group(ctx, ["docker", "compose", "-f", str(compose), "up", "-d", "--no-build",
                                  "--force-recreate"], timeout=600, cwd=workdir)
@@ -595,7 +681,8 @@ def _apply_derived_refresh(pb: _Base, plan: Plan, spec, ctx, track: _Track, *, b
                                       f"up exited {again.returncode}: {_tail(again, 200)}")
         else:
             healthy, health = pb.health(spec)
-        restored = f"restored {st['rollback']}" + (" and the compose base pin" if updated != original else "")
+        restored = (f"restored {st['rollback']}" + (" and the compose base pin" if updated != original else "")
+                    + "".join(f" and {path.name}" for path in files))
         if healthy:
             return check.stamp(_outcome("rolled_back", f"{reason}; {restored}; healthy ({health})",
                                         touched=True, undo=plan.undo))
@@ -647,38 +734,11 @@ class StewardFreshRSS(_Base):
                  f"still ships {_pkgs_text(findings)}")
         if not all(f.package.ecosystem.startswith("Debian") for f in findings):
             return self.refusal(spec.id, still)
-        images = [m.group("ref") for m in _COMPOSE_IMAGE.finditer(text)]
-        if "FRESHRSS_BASE:" not in text or len(images) != 1:
-            return self.refusal(spec.id, f"{still}; {compose} is not the derived build "
-                                         "(build arg FRESHRSS_BASE + one local `image:` tag)")
-        local = images[0]
-        repo = local.rsplit(":", 1)[0]
-        stamp = ctx.now.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        workdir = compose.parent
-        rollback = f"{repo}:rollback-{stamp}"
-        candidate = f"{repo}:candidate-{stamp}"
-        recreate = "docker compose up -d --no-build --force-recreate"
-        undo = (f"docker tag {rollback} {local} && cd {shlex.quote(str(workdir))} && {recreate}")
         pkgs = ", ".join(dict.fromkeys(f.package.name for f in findings))
-        container = str(spec.get("container", "") or spec.id)
-        return Plan(
-            playbook=self.id, component_id=spec.id, finding_keys=[f.key for f in findings],
-            target=f"freshrss derived image refresh (Debian security updates for {pkgs})",
-            lock_keys=[spec.lock],
-            steps=[f"docker build {candidate} from the pinned base with SECURITY_REFRESH={stamp}",
-                   _verify_step(findings, candidate),
-                   f"tag the running image as {rollback}",
-                   f"SECURITY_REFRESH={stamp} {up.FRESHRSS_UP} under deploy lock {spec.lock}",
-                   "health check " + (", ".join(spec.health) or "(none)"),
-                   f"on failure retag {rollback} as {local} and {recreate}",
-                   "rescan the component"],
-            # Debian security updates from the distro archive (like repo-pr base-refresh): not a newly
-            # released upstream artifact, so exempt from the 72 h / two-source rule.
-            undo=undo, release_published=None, fixed_version=_fix_hint(_most_urgent(findings)),
-            state={"refresh": stamp, "current": current, "local": local, "candidate": candidate,
-                   "rollback": rollback, "compose": str(compose), "up": str(up.FRESHRSS_UP),
-                   "container": container},
-        )
+        return _derived_refresh_plan(
+            self, spec, ctx, findings, compose=compose, text=text, current=current, base_arg="FRESHRSS_BASE",
+            up=str(up.FRESHRSS_UP), still=still,
+            target=f"freshrss derived image refresh (Debian security updates for {pkgs})")
 
     def _apply(self, plan, spec, ctx, track):
         if plan.state.get("refresh"):
@@ -703,8 +763,47 @@ class StewardFreshRSS(_Base):
                                       base_arg="FRESHRSS_BASE", up=[plan.state["up"]])
 
 
+_PIP_PIN_LINE = re.compile(r"^\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)==(?P<version>\d+\.\d+\.\d+)\s*(?:#.*)?$")
+
+
+def _pip_refresh_pin(finding: Finding) -> str | None:
+    """The same-major.minor PyPI patch (``X.Y.Z``) fixing ``finding``, or None."""
+    installed = finding.package.version
+    fixed = _min_newer(installed, finding.fixed_versions)
+    if not fixed or not re.fullmatch(r"\d+\.\d+\.\d+", fixed):
+        return None
+    line = _line(installed, 2)
+    return fixed if line is not None and line == _line(fixed, 2) else None
+
+
+def _merge_pip_pins(text: str, pins: dict[str, str]) -> str:
+    """``text`` (pip-security.txt) with each ``name==version`` pin raised to ``pins`` (never
+    lowered); pins it lacks are appended.  Comments and other lines are kept."""
+    wanted = {_norm_py(n): (n, v) for n, v in pins.items()}
+    out: list[str] = []
+    for line in text.splitlines():
+        match = _PIP_PIN_LINE.match(line)
+        key = _norm_py(match["name"]) if match else ""
+        if key in wanted:
+            name, version = wanted.pop(key)
+            if _version_lt(match["version"], version):
+                line = f"{match['name']}=={version}"
+        out.append(line)
+    out.extend(f"{name}=={version}" for name, version in wanted.values())
+    return "\n".join(out) + "\n"
+
+
 class StewardOpenWebUI(_Base):
+    """Upstream release through steward P1; without a newer release, a derived refresh.
+
+    ~/open-webui deploys a local derived build (Dockerfile: the pinned upstream image as
+    OPENWEBUI_BASE plus an apt upgrade layer keyed by SECURITY_REFRESH and the same-line
+    PyPI pins of pip-security.txt).  Without a newer stable release, Debian findings and
+    PyPI findings fixed by a patch on the installed major.minor line are fixed by a new
+    SECURITY_REFRESH (plus those pins); other findings stay open for the next release.
+    """
     id = "steward-openwebui"
+    PIP_FILE = "pip-security.txt"
 
     def plan(self, findings, spec, ctx):
         up = self.updates()
@@ -725,8 +824,7 @@ class StewardOpenWebUI(_Base):
         latest = str(release.get("tag_name") or "").lstrip("v")
         stable = not release.get("draft") and not release.get("prerelease") and up._semver(latest)
         if not stable or up._semver(latest) <= up._semver(current):
-            return self.refusal(spec.id, f"no newer stable Open WebUI release; current image {current} "
-                                         f"still ships {_pkgs_text(findings)}")
+            return self._refresh_plan(findings, spec, ctx, up, compose, text, current)
         release = {k: release.get(k) for k in ("tag_name", "html_url", "published_at", "draft", "prerelease")}
         image = f"{up.OPENWEBUI_IMAGE}:{latest}"
         undo = (f"steward rollback: restore {up.OPENWEBUI_IMAGE}:{current} in {compose} and the "
@@ -735,7 +833,43 @@ class StewardOpenWebUI(_Base):
                            current=current, published=release.get("published_at"), undo=undo,
                            owner_step="steward _p1_openwebui", state={"release": release})
 
+    def _refresh_plan(self, findings, spec, ctx, up, compose: Path, text: str, current: str):
+        debian = [f for f in findings if f.package.ecosystem.startswith("Debian")]
+        pins: dict[str, str] = {}
+        pypi: list[Finding] = []
+        for f in findings:
+            fixed = _pip_refresh_pin(f) if f.package.ecosystem == "PyPI" else None
+            if fixed:
+                name = f.package.name
+                pins[name] = max(pins.get(name, fixed), fixed, key=_vkey())
+                pypi.append(f)
+        fixable = [f for f in findings if f in debian or f in pypi]
+        left = [f for f in findings if f not in fixable]
+        still = f"no newer stable Open WebUI release; current image {current} still ships {_pkgs_text(findings)}"
+        if not fixable:
+            return self.refusal(spec.id, f"{still}, and none of it is fixable by a derived refresh "
+                                         "(Debian upgrade or same-line PyPI patch)")
+        files = None
+        if pins:
+            pip_path = compose.parent / self.PIP_FILE
+            try:
+                old = pip_path.read_text()
+            except OSError as exc:
+                return self.refusal(spec.id, f"{still}; cannot read {pip_path}: {exc}")
+            files = {str(pip_path): [old, _merge_pip_pins(old, pins)]}
+        parts = []
+        if debian:
+            parts.append("Debian security updates for " + ", ".join(dict.fromkeys(f.package.name for f in debian)))
+        if pins:
+            parts.append("PyPI " + ", ".join(f"{n}=={v}" for n, v in sorted(pins.items())))
+        return _derived_refresh_plan(
+            self, spec, ctx, fixable, compose=compose, text=text, current=current, base_arg="OPENWEBUI_BASE",
+            up=str(compose.parent / "up.sh"), still=still, files=files, left=left,
+            target=f"open-webui derived image refresh ({'; '.join(parts)})")
+
     def _apply(self, plan, spec, ctx, track):
+        if plan.state.get("refresh"):
+            return self._apply_refresh(plan, spec, ctx, track)
         check = self.pull_and_verify(ctx, plan.state["image"], plan, spec)
         refused = check.refused()
         if refused:
@@ -755,6 +889,16 @@ class StewardOpenWebUI(_Base):
         untouched = error.startswith(("image pull failed", "image identity mismatch", "GitHub release lookup"))
         return check.stamp(_map_packet(packet, undo=plan.undo, ok=("ok",),
                                        touched_on_failure=bool(packet.get("local_mutation")) or not untouched))
+
+    def _apply_refresh(self, plan, spec, ctx, track):
+        compose = Path(plan.state["compose"])
+        image = self.updates().OPENWEBUI_IMAGE
+        pins = re.findall(re.escape(image) + r":\d+\.\d+\.\d+@sha256:[0-9a-f]{64}", compose.read_text())
+        if len(pins) != 1:
+            return _outcome("refused", f"expected exactly one {image}:<tag>@sha256 pin in {compose}, "
+                                       f"found {len(pins)}", touched=False)
+        return _apply_derived_refresh(self, plan, spec, ctx, track, base=pins[0],
+                                      base_arg="OPENWEBUI_BASE", up=[plan.state["up"]])
 
 
 def _searxng_undo(image: str, pin: str, compose: Path) -> str:
