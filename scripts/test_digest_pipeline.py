@@ -945,6 +945,74 @@ def test_cross_day_wording_dedup_rejects_security_incident_rereport() -> None:
         check(rejected["matched_story"]["url"] == original["url"], rejected)
 
 
+def test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities() -> None:
+    """A security-incident re-report naming the same rare entities repeats beyond the gap.
+
+    Regression for 2026-12-05/07 AI & Tech: the NYT report that China-linked
+    hackers used an advanced A.I. hacking tool to breach the C.I.A., the F.B.I. and
+    the Agriculture Department (dated 12-04) re-ran three days later as TNW's
+    write-up whose headline added the tool's name, Artex.
+    """
+    from news_publish import _frequency_of
+
+    original = {
+        "title": "China-Linked Hackers Used Advanced A.I. Tool to Breach U.S. Agencies",
+        "event": "China-linked hackers used an advanced A.I. hacking tool to breach the C.I.A., "
+                 "the F.B.I. and the Agriculture Department",
+        "summary": "Hackers tied to China used an A.I. hacking tool to break into systems at the "
+                   "C.I.A., the F.B.I. and the Agriculture Department, officials said.",
+        "url": "https://www.nytimes.com/2026/12/04/technology/china-hackers-ai-tool-agencies.html",
+        "editorial_significance": "high", "date_published": "2026-12-04",
+    }
+    repeat = {
+        "title": "China-linked hackers used AI tool Artex to breach CIA, FBI and USDA",
+        "event": "China-linked hackers used the AI hacking tool Artex to breach the CIA, the FBI "
+                 "and the Agriculture Department, the New York Times reported",
+        "event_terms": ["Artex", "New York Times", "Agriculture Department"],
+        "url": "https://thenextweb.com/news/china-linked-hackers-artex-ai-tool-cia-fbi",
+        "editorial_significance": "high", "date_published": "2026-12-07",
+    }
+    single_agency = {
+        "title": "FBI says ransomware gang breached a China trade group's mail server",
+        "event": "The FBI said a ransomware gang breached a China trade group's mail server",
+        "url": "https://wire.example/article/fbi-ransomware-trade-group",
+        "editorial_significance": "high", "date_published": "2026-12-07",
+    }
+    fillers = [
+        {"title": f"China export rule {index} tightens AI chip sales",
+         "event": f"China tightened AI chip export rule {index}",
+         "url": f"https://wire.example/article/china-export-rule-{index}",
+         "date_published": "2026-12-04"}
+        for index in range(3)
+    ]
+    frequency = _frequency_of([{"fresh": [original, repeat, *fillers]}])
+    with patch.object(research, "_names_same_security_incident", return_value=False):
+        check(not research._cross_day_same_event(original, repeat, frequency, date(2026, 12, 7)),
+              "fixture no longer exercises the shared-rare-entity security match")
+    check(research._cross_day_same_event(original, repeat, frequency, date(2026, 12, 7)),
+          "Artex breach re-report was not matched to the published NYT story")
+    check(not research._cross_day_same_event(
+        original, single_agency, _frequency_of([{"fresh": [original, single_agency, *fillers]}]),
+        date(2026, 12, 7)),
+          "a different breach sharing one agency matched the published story")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-05"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['ai-tech']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [original, *fillers],
+        }))
+        run_dir = root / catalog.TOPICS["ai-tech"]["category"] / "2026-12-07"
+        run_dir.mkdir(parents=True)
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(catalog.TOPICS["ai-tech"], [copy.deepcopy(repeat)], run_dir)
+        check(queue == [], f"Artex re-report reached the fetch queue: {queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["matched_story"]["url"] == original["url"], rejected)
+
+
 def test_cross_day_restatement_blocks_rerun_four_days_later() -> None:
     """A re-report restating a published event is rejected beyond the two-day gap.
 
@@ -4568,6 +4636,7 @@ def main() -> None:
         test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics,
         test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog,
         test_cross_day_wording_dedup_rejects_security_incident_rereport,
+        test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities,
         test_cross_day_restatement_blocks_rerun_four_days_later,
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,

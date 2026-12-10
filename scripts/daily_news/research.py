@@ -65,6 +65,15 @@ CROSS_DAY_EVENT_STRONG_MIN_RARE = 2
 # cyberattack, compromise) and both headlines name the same corpus-rare entity,
 # even when its wording and event terms add new detail (11-26/28 AI & Tech: the
 # 1Password breach re-ran as "1Password says it was hacked but users' vaults are safe").
+# It matches at any date gap within the dedup window when the two records' titles
+# and events together name at least CROSS_DAY_SECURITY_MIN_SHARED_RARE of the same
+# corpus-rare entities (12-05/07 AI & Tech: the NYT report of China-linked hackers
+# breaching the CIA, the FBI and the Agriculture Department re-ran three days later
+# as TNW's write-up naming the tool, Artex, in a headline the original lacked).
+CROSS_DAY_SECURITY_MIN_SHARED_RARE = 2
+# Dotted acronyms ("C.I.A.", "F.B.I.") collapse to their letters before entity
+# extraction so NYT house style matches other outlets' "CIA"/"FBI".
+_DOTTED_ACRONYM = re.compile(r"\b(?:[A-Za-z]\.){2,}")
 _SECURITY_INCIDENT = re.compile(
     r"\b(?:breach(?:es|ed)?|hack(?:s|ed|ers?)?|intrusions?|ransomware|cyber-?attacks?"
     r"|compromised|broke\s+into|break-?ins?)\b",
@@ -166,13 +175,14 @@ def _restates_published_event(story: dict, item: dict, frequency: Any, story_tex
     return sum(1 for token in covered if counts[token] <= rare_limit) >= CROSS_DAY_EVENT_STRONG_MIN_RARE
 
 
-def _same_security_incident(story: dict, item: dict, frequency: Any) -> bool:
-    """Both describe a security incident and both headlines name one rare entity.
+def _security_incident_shared_rare(story: dict, item: dict, frequency: Any,
+                                   fields: tuple[str, ...]) -> set[str]:
+    """Corpus-rare entity tokens of ``fields`` shared by two security-incident records.
 
-    Requires news_publish's minimum shared title/event wording, an incident word
-    (_SECURITY_INCIDENT) in each record's title or event, and a capitalized or
-    alphanumeric headline token (not itself an incident word) shared by both
-    titles and rare in the event corpus.
+    Empty unless both records share news_publish's minimum title/event wording and
+    each has an incident word (_SECURITY_INCIDENT) in its title or event. Entity
+    tokens are capitalized or alphanumeric words (not themselves incident words),
+    with dotted acronyms collapsed (_DOTTED_ACRONYM).
     """
     from news_publish import (EVENT_MIN_SHARED_TOKENS, EVENT_MIN_TOKEN_OVERLAP,
                               _event_tokens, _story_event_tokens)
@@ -180,23 +190,45 @@ def _same_security_incident(story: dict, item: dict, frequency: Any) -> bool:
     story_tokens = _story_event_tokens(story)
     item_tokens = _story_event_tokens(item)
     if not story_tokens or not item_tokens:
-        return False
+        return set()
     shared = story_tokens & item_tokens
     if (len(shared) < EVENT_MIN_SHARED_TOKENS
             or len(shared) / min(len(story_tokens), len(item_tokens)) < EVENT_MIN_TOKEN_OVERLAP):
-        return False
+        return set()
     for record in (story, item):
         if not _SECURITY_INCIDENT.search(f"{record.get('title') or ''} {record.get('event') or ''}"):
-            return False
+            return set()
 
     def entities(record: dict) -> set[str]:
-        names = {token for token in attention_match.entity_tokens(record.get("title"))
-                 if not _SECURITY_INCIDENT.fullmatch(token)}
+        names: set[str] = set()
+        for field in fields:
+            text = _DOTTED_ACRONYM.sub(lambda match: match.group(0).replace(".", ""),
+                                       str(record.get(field) or ""))
+            names |= {token for token in attention_match.entity_tokens(text)
+                      if not _SECURITY_INCIDENT.fullmatch(token)}
         return _event_tokens(" ".join(sorted(names)))
 
     counts, documents = frequency
     rare_limit = max(2, documents // 100)
-    return any(counts[token] <= rare_limit for token in entities(story) & entities(item))
+    return {token for token in entities(story) & entities(item) if counts[token] <= rare_limit}
+
+
+def _same_security_incident(story: dict, item: dict, frequency: Any) -> bool:
+    """Both describe a security incident and both headlines name one rare entity.
+
+    See _security_incident_shared_rare; the shared rare entity must be in both titles.
+    """
+    return bool(_security_incident_shared_rare(story, item, frequency, ("title",)))
+
+
+def _names_same_security_incident(story: dict, item: dict, frequency: Any) -> bool:
+    """Both describe a security incident naming the same rare entities in title or event.
+
+    See _security_incident_shared_rare; at least CROSS_DAY_SECURITY_MIN_SHARED_RARE
+    shared rare entities across each record's title and event.
+    """
+    return len(_security_incident_shared_rare(
+        story, item, frequency, ("title", "event"))) >= CROSS_DAY_SECURITY_MIN_SHARED_RARE
 
 
 def refetch_article_date(url: str, title: str) -> str | None:
@@ -1554,7 +1586,9 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     When news_publish._same_event fails only on its rare-headline-word gate, a
     candidate whose event terms all appear in the story and name a rare entity
     outside its own headline still counts, within the same date gap, as does a
-    re-report of the same security incident (_same_security_incident).
+    re-report of the same security incident (_same_security_incident). A security
+    incident whose titles and events share CROSS_DAY_SECURITY_MIN_SHARED_RARE rare
+    entities (_names_same_security_incident) matches at any date gap.
     A story whose URL is a live blog or other multi-development page
     (contracts.is_non_article_page) matches a candidate dated after it only by
     shared URL key: wording shared with a continuing story's live page does not
@@ -1585,6 +1619,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
             return True
         if (_same_security_incident(story, item, frequency)
                 and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
+            return True
+        if _names_same_security_incident(story, item, frequency):
             return True
         if not _shares_named_entity(item, story_text):
             return False
@@ -1709,6 +1745,7 @@ def phase_3_rank(
             "source_domain_cap": SOURCE_DOMAIN_CAP,
             "fresh_days_back": FRESH_DAYS_BACK,
             "cross_day_event_strong_coverage": CROSS_DAY_EVENT_STRONG_COVERAGE,
+            "cross_day_security_min_shared_rare": CROSS_DAY_SECURITY_MIN_SHARED_RARE,
             "cross_day_event_strong_min_rare": CROSS_DAY_EVENT_STRONG_MIN_RARE,
             "continuation_dedup_sections": sorted(attention.CONTINUATION_SECTIONS),
             "continuing_min_probability": attention.CONTINUING_MIN_PROBABILITY,
