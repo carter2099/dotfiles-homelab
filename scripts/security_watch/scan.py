@@ -52,6 +52,24 @@ def _union(into: list[str], items) -> None:
             into.append(item)
 
 
+def _package_entry(package: Package, fixed) -> dict:
+    return {"ecosystem": package.ecosystem, "name": package.name, "version": package.version,
+            "fixed": list(dict.fromkeys(f for f in fixed if f))}
+
+
+def _add_other(finding: Finding, entry: dict) -> None:
+    """List ``entry`` among ``finding.other_packages`` (merging fixed versions), unless it is
+    the primary package."""
+    ident = (entry["ecosystem"], entry["name"], entry["version"])
+    if ident == (finding.package.ecosystem, finding.package.name, finding.package.version):
+        return
+    for other in finding.other_packages:
+        if (other["ecosystem"], other["name"], other["version"]) == ident:
+            _union(other["fixed"], entry["fixed"])
+            return
+    finding.other_packages.append(entry)
+
+
 class _Collector:
     """Builds findings keyed ``component|group`` and tracks unknown/failed components."""
 
@@ -103,8 +121,18 @@ class _Collector:
             _union(existing.fixed_versions, fixed)
         elif fixed and not existing.fix_available:
             # One finding carries one package: prefer the package that has a fix.
+            previous = _package_entry(existing.package, existing.fixed_versions)
             existing.package = package
             existing.fixed_versions = list(dict.fromkeys(fixed))
+            existing.other_packages = [o for o in existing.other_packages
+                                       if (o["ecosystem"], o["name"], o["version"]) !=
+                                       (package.ecosystem, package.name, package.version)]
+            _add_other(existing, previous)
+        else:
+            # Kept, not dropped: a fix for the primary package alone leaves this one affected
+            # (blog 2026-12-10: thruster's golang.org/x/net hid behind its Go stdlib finding,
+            # the go-builder fix "failed" verification and tripped the breaker).
+            _add_other(existing, _package_entry(package, fixed))
         existing.fix_available = bool(existing.fixed_versions)
         _union(existing.advisory_ids, advisory_ids)
         _union(existing.cves, cves)

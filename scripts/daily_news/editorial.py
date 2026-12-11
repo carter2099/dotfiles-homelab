@@ -7,12 +7,13 @@ import json
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import runtime
+from . import contracts, runtime
 from .catalog import *
 from .contracts import *
 from .contracts import _same_event_evidence_keys
@@ -83,6 +84,43 @@ def prepare_editorial_candidates(
         reverse=True,
     )
     return eligible[:15], rejected
+
+def reject_cited_recent_coverage(
+    candidates: list[dict],
+    covered: set[str],
+) -> tuple[list[dict], list[dict], dict[str, list[str]]]:
+    """Drop candidates whose article cites a story a section ran recently.
+
+    A retelling links to the report it retells, while its own URL and Phase 2b
+    evidence can miss the covered article (digest-quality audit 2026-12-09:
+    AI & Tech ran the NYT's China/AI-hacking report on 12-05 and thenextweb's
+    retelling, which cites that NYT article, on 12-07). ``covered`` holds the
+    articles sections published, without their own citations. Returns the kept
+    candidates, the rejections with the matched ledger key, and the collected
+    links by candidate URL so Phase 6 does not fetch the selected pages again.
+    """
+    if not candidates or not covered:
+        return candidates, [], {}
+    urls = [candidate.get("url", "") for candidate in candidates]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fetched = list(pool.map(contracts.collect_referenced_urls, urls))
+    dateless = dateless_coverage_index(covered)
+    kept: list[dict] = []
+    rejected: list[dict] = []
+    for candidate, referenced in zip(candidates, fetched):
+        cited_url, matched_key = cited_recent_coverage(referenced, covered, dateless)
+        if not matched_key:
+            kept.append(candidate)
+            continue
+        rejected.append({
+            "candidate_id": candidate.get("candidate_id", ""),
+            "title": candidate.get("title", ""),
+            "url": candidate.get("url", ""),
+            "cited_url": cited_url,
+            "matched_key": matched_key,
+            "reason": "cites_recent_coverage",
+        })
+    return kept, rejected, dict(zip(urls, fetched))
 
 def validate_editorial_proposal(
     proposal: dict,
@@ -418,6 +456,17 @@ def phase_6_curate(
     started = time.time()
     today_str = issue_date.isoformat()
     candidates, dropped = prepare_editorial_candidates(summaries, blocked_urls)
+    # run_dir is <digests root>/<category>/<run>; the ledger spans every category.
+    recent_stories = load_recent_coverage_ledger(
+        run_dir.parent.parent, issue_date, CROSS_DAY_DEDUP_DAYS, include_referenced=False
+    )
+    candidates, cited_rejected, candidate_links = reject_cited_recent_coverage(
+        candidates, recent_stories
+    )
+    for rejection in cited_rejected:
+        print(f"  [6a prep] dropped {rejection['candidate_id']}: cites "
+              f"{rejection['matched_key']}, covered in the previous "
+              f"{CROSS_DAY_DEDUP_DAYS} days")
     # Deterministic freshness gate: only candidates inside the fresh window
     # (or with undetermined dates) may populate the section. When none are
     # eligible, an empty section is the honest outcome and must not be
@@ -468,6 +517,7 @@ def phase_6_curate(
             "proposal": empty_proposal,
             "output": output,
             "validation_warnings": [],
+            "recent_coverage_rejected": cited_rejected,
         })
         runtime.complete_phase_json(
             state,
@@ -756,6 +806,7 @@ def phase_6_curate(
         # Final validation warnings (proposal + critic review) so the shipped
         # selection's drops/caps are auditable from the final artifact.
         "validation_warnings": proposal_warnings + review_warnings,
+        "recent_coverage_rejected": cited_rejected,
     })
     editorial_degraded = bool(output["editorial"]["degraded"])
     runtime.complete_phase_json(
@@ -775,5 +826,5 @@ def phase_6_curate(
           f"review={review_status} ({elapsed:.0f}s)")
     # Record canonical/related links from the selected stories so later topics
     # block the same event under a different URL (digest-quality audit 2026-08-26).
-    record_referenced_urls(topic, fresh, run_dir)
+    record_referenced_urls(topic, fresh, run_dir, known=candidate_links)
     return fresh

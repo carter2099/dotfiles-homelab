@@ -27,7 +27,9 @@ Verification rescans the component and checks the keys the playbook verified it 
 the action ``pending`` in stage ``verify`` and later ticks re-verify it for up to
 ``VERIFY_RETRY``.  A complete rescan is ``verified`` when every key cleared, or when some
 cleared and no key of the highest urgency among them is still open (detail lists the
-leftovers); otherwise ``unverified`` and the breaker opens.
+leftovers); otherwise ``unverified`` and the breaker opens.  A key that stays open only
+through another package of the same advisory (``Finding.other_packages``; the plan's
+``addressed`` package is gone) counts as cleared by the action.
 
 Playbooks own the mutation (and take the deploy lock themselves); this module owns
 the journal, the breaker and every policy decision.  Multi-tick actions started on
@@ -202,12 +204,16 @@ def _key_rank(ctx: ActCtx, key: str, remaining: list[Finding]) -> int:
     return _URGENCY_RANK.get(finding.urgency, 0) if finding is not None else 0
 
 
-def _verify(ctx: ActCtx, component: str, keys: list[str], since: datetime) -> tuple[str, str, str]:
+def _verify(ctx: ActCtx, component: str, keys: list[str], since: datetime,
+            addressed: Mapping[str, Any] | None = None) -> tuple[str, str, str]:
     """Rescan ``component`` and judge ``keys``: (status, breaker reason or "", note for the detail).
 
     ``pending`` while the rescan is incomplete (or raised) and ``since`` is younger than
     ``VERIFY_RETRY``; ``verified`` when every key cleared, or some cleared and none of the
-    highest-urgency keys is still open; else ``unverified`` (trips the breaker)."""
+    highest-urgency keys is still open; else ``unverified`` (trips the breaker).  A key still
+    open whose rescan no longer lists the package the plan addressed (``addressed``: key ->
+    [ecosystem, name]) counts as cleared by this action: the finding stays open only for
+    another package of the same advisory, which needs its own fix."""
     error = ""
     try:
         remaining, complete = ctx.rescan(component)
@@ -220,20 +226,39 @@ def _verify(ctx: ActCtx, component: str, keys: list[str], since: datetime) -> tu
             return "unverified", reason, reason
         return "pending", "", (f"verification pending: rescan incomplete{error}; retried until "
                                f"{model.iso(since + VERIFY_RETRY)}")
-    open_keys = {f.key for f in remaining if f.status != "fixed"}
-    still = [k for k in keys if k in open_keys]
+    open_rows = {f.key: f for f in remaining if f.status != "fixed"}
+    still: list[str] = []
+    moved: list[str] = []
+    for key in keys:
+        row = open_rows.get(key)
+        if row is None:
+            continue
+        target = (addressed or {}).get(key)
+        if target and tuple(target) not in row.package_names():
+            moved.append(f"{key} ({row.package.ident()})")
+        else:
+            still.append(key)
+    moved_note = f"left open by packages this fix does not cover: {', '.join(moved)}" if moved else ""
     if not still:
-        return "verified", "", ""
+        return "verified", "", moved_note
     cleared = len(keys) - len(still)
     ranks = {k: _key_rank(ctx, k, remaining) for k in keys}
     top = min(ranks.values())
     top_open = [k for k in still if ranks[k] == top]
     if cleared and not top_open:
-        return "verified", "", f"{cleared} of {len(keys)} cleared; still open: {', '.join(still)}"
+        note = f"{cleared} of {len(keys)} cleared; still open: {', '.join(still)}"
+        return "verified", "", f"{note}; {moved_note}" if moved_note else note
     reason = f"findings still open after fix: {', '.join(still)}"
     if cleared:
         reason += f" ({cleared} of {len(keys)} cleared; most urgent still open: {', '.join(top_open)})"
+    if moved_note:
+        reason += f"; {moved_note}"
     return "unverified", reason, reason
+
+
+def _addressed(action: Mapping[str, Any]) -> dict:
+    """The plan's key -> [ecosystem, name] map of a journaled action ({} for older actions)."""
+    return dict((action.get("plan") or {}).get("addressed") or {})
 
 
 def _journal(ctx: ActCtx, action_id: int, playbook: str, component: str, target: str, *, status: str,
@@ -262,7 +287,7 @@ def _settle(ctx: ActCtx, action_id: int, playbook: str, component: str, target: 
     finished = status != "pending"
     if status == "done" and outcome.verify:
         keys = [str(k) for k in state.get("verified_keys") or ()] or list(finding_keys)
-        status, trip, note = _verify(ctx, component, keys, ctx.now)
+        status, trip, note = _verify(ctx, component, keys, ctx.now, _addressed(ctx.store.get_action(action_id)))
         if status == "pending":
             finished = False
             state.update(stage="verify", verify_keys=keys, verify_since=model.iso(ctx.now), verify_detail=detail)
@@ -282,7 +307,7 @@ def _reverify(ctx: ActCtx, action: dict) -> dict | Refusal:
     state = dict(action.get("state") or {})
     keys = [str(k) for k in state.get("verify_keys") or ()] or list(action.get("finding_keys") or [])
     since = model.parse_iso(state.get("verify_since")) or _activity_time(action) or ctx.now
-    status, trip, note = _verify(ctx, component, keys, since)
+    status, trip, note = _verify(ctx, component, keys, since, _addressed(action))
     if status == "pending":
         return Refusal(pb_id, component, f"action #{action_id}: {note}", alert=False)
     state.pop("stage", None)
@@ -626,6 +651,19 @@ def _plan(playbook: Playbook, group: list[Finding], spec: config.ComponentSpec, 
     if not isinstance(planned, Plan):
         _refuse(ctx, result, Refusal(playbook.id, spec.id, f"plan returned {type(planned).__name__}", alert=True))
         return None
+    return _annotate(planned, group)
+
+
+def _annotate(planned: Plan, group: list[Finding]) -> Plan:
+    """Record which package each covered finding's fix addresses (verification reads it) and
+    name the other packages those findings keep open."""
+    by_key = {f.key: f for f in group}
+    covered = [by_key[k] for k in planned.finding_keys if k in by_key]
+    planned.addressed = {f.key: [f.package.ecosystem, f.package.name] for f in covered}
+    left = [f"{f.key}: {o['ecosystem']}/{o['name']}@{o['version']}" for f in covered for o in f.other_packages]
+    if left:
+        planned.steps = [*planned.steps, "not covered by this fix (those findings stay open for these "
+                                         "packages until their own fix): " + "; ".join(left)]
     return planned
 
 
@@ -803,8 +841,9 @@ def list_manual(ctx: ActCtx, registry: Mapping[str, Playbook] | None = None) -> 
                 except Exception as exc:
                     planned = Refusal(pb_id, component, f"plan failed: {type(exc).__name__}: {exc}"[:500])
                 if isinstance(planned, Plan):
-                    row.update(target=planned.target, plan_steps=list(planned.steps),
-                               age_gate=_two_source_gate(planned, group, ctx))
+                    planned = _annotate(planned, group)
+                    row.update(finding_keys=list(planned.finding_keys), target=planned.target,
+                               plan_steps=list(planned.steps), age_gate=_two_source_gate(planned, group, ctx))
                 elif isinstance(planned, Refusal):
                     row["refusal"] = planned.reason
                 else:

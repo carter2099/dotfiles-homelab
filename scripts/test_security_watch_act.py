@@ -685,6 +685,41 @@ class VerifyTests(ActTestBase):
         self.assertNotIn("still open", result.executed[0]["detail"])
         self.assertFalse(self.store.breaker()["open"])
 
+    def test_key_left_open_only_by_another_package_is_verified(self):
+        # blog 2026-12-10 (action #99): the go-builder fix cleared Go stdlib, thruster's
+        # golang.org/x/net kept the key open, and the breaker tripped on a fix that worked.
+        xnet = {"ecosystem": "Go", "name": "golang.org/x/net", "version": "0.62.0", "fixed": ["0.64.0"]}
+        before = make_finding(cve="CVE-2026-97044", eco="Go", name="stdlib", version="1.27.4", fixed="1.27.5")
+        before.other_packages = [dict(xnet)]
+        after = dataclasses.replace(before, package=Package("Go", "golang.org/x/net", "0.62.0"),
+                                    fixed_versions=["0.64.0"], other_packages=[])
+        self.stored(before)
+        self.remaining["freshrss"] = [after]
+        pb = FakePlaybook("steward-freshrss")
+        result = act.act([before], self.ctx(), registry={pb.id: pb})
+        row = result.executed[0]
+        self.assertEqual(row["status"], "verified")
+        self.assertIn("left open by packages this fix does not cover: "
+                      "freshrss|CVE-2026-97044 (Go/golang.org/x/net@0.62.0)", row["detail"])
+        self.assertFalse(self.store.breaker()["open"])
+        self.assertEqual(self.store.get_action(row["id"])["plan"]["addressed"],
+                         {"freshrss|CVE-2026-97044": ["Go", "stdlib"]})
+        self.assertIn("freshrss|CVE-2026-97044: Go/golang.org/x/net@0.62.0", pb.applied[0].steps[-1])
+
+    def test_key_still_listing_the_addressed_package_is_unverified(self):
+        finding = make_finding(cve="CVE-2026-97044", eco="Go", name="stdlib", version="1.27.4", fixed="1.27.5")
+        finding.other_packages = [{"ecosystem": "Go", "name": "golang.org/x/net", "version": "0.62.0",
+                                   "fixed": ["0.64.0"]}]
+        self.stored(finding)
+        # the fix did not land: stdlib is still affected, now listed after x/net
+        self.remaining["freshrss"] = [dataclasses.replace(
+            finding, package=Package("Go", "golang.org/x/net", "0.62.0"), fixed_versions=["0.64.0"],
+            other_packages=[{"ecosystem": "Go", "name": "stdlib", "version": "1.27.4", "fixed": ["1.27.5"]}])]
+        pb = FakePlaybook("steward-freshrss")
+        result = act.act([finding], self.ctx(), registry={pb.id: pb})
+        self.assertEqual(result.executed[0]["status"], "unverified")
+        self.assertTrue(self.store.breaker()["open"])
+
     def test_incomplete_rescan_stays_pending_and_is_reverified_next_tick(self):
         finding = make_finding()
         self.incomplete.add("freshrss")

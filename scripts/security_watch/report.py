@@ -15,7 +15,6 @@ SCHEMA = 1
 _URGENCY_RANK = {model.URGENCY_URGENT: 0, model.URGENCY_NORMAL: 1, model.URGENCY_LOW: 2}
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
 _NOT_EXECUTED = ("proposed", "refused")
-_FAILED = ("failed", "rolled_back", "unverified")
 
 
 def _iso(value: Any) -> str | None:
@@ -58,6 +57,7 @@ def finding_row(f: model.Finding, specs: Any) -> dict:
         "reasons": list(f.reasons),
         "first_seen": f.first_seen,
         "status": f.status,
+        "other_packages": [f"{o.get('ecosystem')}/{o.get('name')}@{o.get('version')}" for o in f.other_packages],
     }
 
 
@@ -79,17 +79,6 @@ def _sources(store, now: datetime) -> list[dict]:
             "ok_rate_7d": store.source_ok_rate(name, week),
         })
     return rows
-
-
-def _superseded_by(action: dict, actions: list[dict], open_keys: set[str]) -> int | None:
-    """Id of a later verified action on the same component when none of this failed action's
-    findings is still open: the component was fixed and health-checked since, so the failure
-    needs no attention (2026-11-21: #56 was escalated overnight after #58 had fixed it)."""
-    if action.get("status") not in _FAILED or any(k in open_keys for k in action.get("finding_keys") or ()):
-        return None
-    return next((later["id"] for later in actions
-                 if later["id"] > action["id"] and later.get("component_id") == action.get("component_id")
-                 and later.get("status") == "verified"), None)
 
 
 def _actions(store, since: datetime, open_keys: set[str]) -> tuple[list[dict], list[dict]]:
@@ -119,7 +108,7 @@ def _actions(store, since: datetime, open_keys: set[str]) -> tuple[list[dict], l
                 "undo": a.get("undo") or "",
                 "started_at": _iso(a.get("started_at")),
                 "finished_at": _iso(a.get("finished_at")),
-                "superseded_by": _superseded_by(a, actions, open_keys),
+                "superseded_by": notify.superseded_by(a, actions, open_keys),
             })
     return executed, proposed
 

@@ -192,6 +192,20 @@ def _target(action: dict) -> str:
     return text if len(text) <= 160 else text[:159].rstrip(", ") + "…"
 
 
+def superseded_by(action: dict, actions: list[dict], open_keys: set[str]) -> int | None:
+    """Id of a later verified action on the same component when none of this failed action's
+    findings is still open: the component was fixed and health-checked since, so the failure
+    needs no attention.  The report marks it (2026-11-21: #56 was escalated overnight after
+    #58 had fixed it) and the urgent email skips it (2026-12-11: supervised #103 and #109
+    failed, their re-runs #105 and #110 verified, and the next tick still emailed both)."""
+    if action.get("status") not in FAILED_ACTION_STATUSES or any(
+            k in open_keys for k in action.get("finding_keys") or ()):
+        return None
+    return next((later["id"] for later in actions
+                 if later["id"] > action["id"] and later.get("component_id") == action.get("component_id")
+                 and later.get("status") == "verified"), None)
+
+
 def _covering(actions: list[dict], key: str) -> dict | None:
     rows = [a for a in actions if key in (a.get("finding_keys") or [])]
     return max(rows, key=lambda a: int(a.get("id") or 0)) if rows else None
@@ -541,18 +555,21 @@ def urgent_items(findings: list[model.Finding], new_signals: list[model.Signal],
                 "match it against what the homelab runs.",
                 "Needs you: read the briefing and check whether any homelab service uses the affected software."))
 
-    for row in store.actions_since(now - timedelta(hours=24)):
+    recent = store.actions_since(now - timedelta(hours=24))
+    open_keys = {f.key for f in findings if f.status != "fixed"}
+    for row in recent:
         status = str(row.get("status") or "")
-        if status not in FAILED_ACTION_STATUSES:
+        if status not in FAILED_ACTION_STATUSES or superseded_by(row, recent, open_keys) is not None:
             continue
         component = row.get("component_id") or "?"
         undo = f" If production misbehaves, undo it: {row['undo']}" if row.get("undo") else ""
+        who = ("A supervised fix (security_watch_runner.py fix) tried to fix a vulnerability"
+               if row.get("mode") == "manual" else "The watcher tried to fix a vulnerability automatically")
         items.append({
             "dedupe": f"action:{row.get('id')}:{status}",
             "status": STATUS_FIX_FAILED,
             "title": service_name(_spec(specs, component), component),
-            "sections": [("Status", f"The watcher tried to fix a vulnerability automatically "
-                                    f"({_target(row)}) and the attempt "
+            "sections": [("Status", f"{who} ({_target(row)}) and the attempt "
                                     f"{_FAILED_WORDS.get(status, status)}: {_sentence(row.get('detail') or 'no detail')}"),
                          ("Next", f"Needs you: check the service and the open issue.{undo}")],
             "details": [f"action #{row.get('id')}; playbook {row.get('playbook', '?')} on {component}; status {status}"],
@@ -716,9 +733,22 @@ def _counts(items: list[dict]) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda kv: order.get(kv[0], len(order)))
 
 
+def _count_text(status: str, n: int) -> str:
+    """"2 automatic fixes failed", "automatic fixes paused" (one breaker, no count), "1 fixed"."""
+    if status == STATUS_PAUSED:
+        return status.lower()
+    if status == STATUS_FIX_FAILED and n != 1:
+        return f"{n} automatic fixes failed"
+    return f"{n} {status.lower()}"
+
+
+def _counts_text(items: list[dict]) -> str:
+    return ", ".join(_count_text(status, n) for status, n in _counts(items))
+
+
 def subject_line(items: list[dict]) -> str:
     """"Security watch: 1 still vulnerable, 1 fixed — <service of the most pressing item>"."""
-    counts = ", ".join(f"{n} {status.lower()}" for status, n in _counts(items))
+    counts = _counts_text(items)
     order = {s: i for i, s in enumerate(_STATUS_ORDER)}
     lead = min(items, key=lambda i: (order.get(i.get("status") or "", len(order)), _rank(i)))
     subject = f"Security watch: {counts} — {_short(str(lead.get('title') or ''))}"
@@ -740,8 +770,7 @@ def render_html(items: list[dict], now: datetime, *, more: int = 0, open_now: li
     bottom = _bottom_line(open_now)
     if bottom:
         parts.append(bottom)
-    parts.append(f"<p style=\"color:#555\">This email: "
-                 f"{html.escape(', '.join(f'{n} {s.lower()}' for s, n in _counts(items)))} "
+    parts.append(f"<p style=\"color:#555\">This email: {html.escape(_counts_text(items))} "
                  f"(checked {html.escape(_when(now))}).</p>")
     for item in items:
         status = item.get("status") or "UPDATE"

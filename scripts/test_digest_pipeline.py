@@ -3311,6 +3311,83 @@ def test_phase_six_backfills_missing_date_confirmed_on_curated_fresh() -> None:
         )
 
 
+def test_phase_six_drops_candidate_citing_recent_coverage() -> None:
+    """A retelling that cites an article a section ran in the previous five days
+    is dropped before curation (digest-quality audit 2026-12-09: AI & Tech ran
+    the NYT China/AI-hacking report on 12-05 and thenextweb's retelling on
+    12-07); a story citing only a link an earlier story also cited is kept."""
+    nyt_url = "https://www.nytimes.com/2026/12/04/us/politics/ai-china-computer-security.html"
+    shared_link = "https://github.com/example-org/example-tool"
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        earlier = root / "ai-tech" / "2026-12-05"
+        earlier.mkdir(parents=True)
+        (earlier / "06-curated.json").write_text(json.dumps({
+            "fresh": [{"title": "Aided by A.I., China Is Said to Have Hacked Several U.S. Agencies",
+                       "url": nyt_url}],
+        }))
+        (earlier / "referenced-urls.json").write_text(json.dumps({
+            "schema_version": catalog.REFERENCED_URLS_SCHEMA_VERSION,
+            "stories": [{"url": nyt_url, "referenced_urls": [shared_link]}],
+        }))
+        run_dir = root / "ai-tech" / "2026-12-07"
+        run_dir.mkdir(parents=True)
+        base = {
+            "source_domain": "example.com",
+            "category": "Security",
+            **validated_high_fields(),
+            "date_published": "2026-12-06",
+            "source_verdict": "fresh",
+            "judge_verdict": "keep",
+        }
+        retelling = {
+            **base,
+            "title": "China-linked hackers used AI tool Artex to breach US agencies, NYT reports",
+            "url": "https://thenextweb.com/news/china-hackers-ai-tool-artex-us-agencies",
+            "summary": "Retelling of the NYT report.",
+        }
+        other = {
+            **base,
+            "title": "Example tool ships a new release",
+            "url": "https://example.com/example-tool-release",
+            "summary": "Unrelated release.",
+        }
+        links = {
+            retelling["url"]: ["nytimes.com/2026/12/04/us/politics/ai-china-computer-security.html"],
+            other["url"]: ["github.com/example-org/example-tool"],
+        }
+        proposal = {
+            "selected_fresh": [
+                {"candidate_id": editorial.editorial_candidate_id(item),
+                 "editorial_summary": item["summary"], "selection_reason": "Impact."}
+                for item in (retelling, other)
+            ],
+            "rejected": [],
+            "gaps": "",
+            "balance_summary": "Two stories.",
+        }
+        responses = [
+            json.dumps(proposal),
+            json.dumps({"verdict": "approve", "changes": [], "notes": "OK"}),
+        ]
+        with patch.object(runtime, "DIGESTS_DIR", root), patch.object(
+            runtime, "_call_llm_proxy", side_effect=responses
+        ), patch(
+            "daily_news.contracts.collect_referenced_urls",
+            side_effect=lambda url: links.get(url, []),
+        ) as fetch:
+            fresh = editorial.phase_6_curate(catalog.TOPICS["ai-tech"], [retelling, other], run_dir)
+        check([story["url"] for story in fresh] == [other["url"]], fresh)
+        check(fetch.call_count == 2, f"selected pages fetched again: {fetch.call_args_list}")
+        final = json.loads((run_dir / "06c-editorial-final.json").read_text())
+        rejected = final["recent_coverage_rejected"]
+        check(len(rejected) == 1 and rejected[0]["url"] == retelling["url"], rejected)
+        check(rejected[0]["matched_key"] == contracts.coverage_key(nyt_url), rejected)
+        sidecar = json.loads((run_dir / "referenced-urls.json").read_text())
+        check(sidecar["stories"] == [{"url": other["url"], "referenced_urls": links[other["url"]]}],
+              sidecar)
+
+
 def editorial_fixture(issue_date: str | None = None) -> list[dict]:
     # Phase-oriented fixtures derive freshness from the immutable run date;
     # pure proposal tests default to the current date.
@@ -4685,6 +4762,7 @@ def main() -> None:
         test_phase_five_gates_date_unverified_findings_on_fetched_date,
         test_cached_curation_regenerates_referenced_url_sidecar,
         test_phase_six_backfills_missing_date_confirmed_on_curated_fresh,
+        test_phase_six_drops_candidate_citing_recent_coverage,
         test_editorial_validation,
         test_editorial_critic_patch_contract,
         test_editorial_drops_stale_fresh_selection,

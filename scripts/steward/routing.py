@@ -346,7 +346,8 @@ def _doc_path(ctx, raw):
 def _recheck_prompt(section, finding, doc, diff):
     return (
         "You are an independent, read-only reviewer for an automated documentation edit. "
-        "Do NOT edit files, run git, or change anything; only answer.\n\n"
+        "You have no tools: judge only from the finding and the diff below. Do not ask for "
+        "files or commands and do not write tool calls; only answer.\n\n"
         f"Audit section: {section}\nFinding id: {finding['id']}\n"
         f"Finding claim: {finding['claim']}\n"
         f"Finding evidence: {finding['evidence']}\n"
@@ -430,8 +431,14 @@ def execute_doc_fix(section, finding, ctx):
         doc.write_bytes(original)
 
     doc.write_bytes(updated)
+    prompt = _recheck_prompt(section, finding, doc, diff)
     try:
-        packet = ctx.parse_json(ctx.call_model(_recheck_prompt(section, finding, doc, diff)))
+        try:
+            packet = ctx.parse_json(ctx.call_model(prompt))
+        except Exception as exc:  # one retry, like the audit judges (2026-12-09: tool-call text)
+            packet = ctx.parse_json(ctx.call_model(
+                f"{prompt}\n\nYour previous response could not be used: {str(exc)[:300]}\n"
+                "You have no tools. Return only the JSON packet."))
     except Exception as exc:  # model/transport failure: never keep an unchecked edit
         restore()
         return _row(section, finding, "failed",

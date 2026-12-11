@@ -342,6 +342,27 @@ class NotifyTests(_StoreCase):
         self.assertEqual(len(sent), 2)
         self.assertEqual("Security watch: 1 automatic fix failed — FreshRSS reader", sent[1][0])
 
+    def test_failed_fix_superseded_by_a_verified_retry_is_not_emailed(self):
+        # 2026-12-11: supervised #103 and #109 failed, their re-runs #105 and #110 verified, and
+        # the next tick still emailed "2 automatic fix failed" about both.
+        superseded = self._action("llm-proxy", "release-rebuild", "failed", "go1.27.5 rebuild", "sudo blocked",
+                                  at=NOW - timedelta(minutes=30))
+        self._action("llm-proxy", "release-rebuild", "verified", "go1.27.5 rebuild", at=NOW - timedelta(minutes=25))
+        other = self._action("freshrss", "steward-freshrss", "failed", "freshrss 1.30.5", "gh pr create failed",
+                             at=NOW - timedelta(minutes=20))
+        plan = model.Plan(playbook="repo-pr", component_id="blog", finding_keys=["blog|CVE-2026-2"],
+                          target="blog: go.mod bump", lock_keys=["app-blog"], steps=[], undo="")
+        manual = self.store.start_action(plan, mode="manual", status="running", now=NOW - timedelta(minutes=10))
+        self.store.update_action(manual, status="failed", detail="go get failed", now=NOW - timedelta(minutes=10),
+                                 finished=True)
+        items = notify.urgent_items([], [], self.store, self.policy, self.specs, NOW)
+        self.assertEqual(sorted(i["dedupe"] for i in items),
+                         sorted([f"action:{other}:failed", f"action:{manual}:failed"]))
+        self.assertNotIn(f"action:{superseded}:failed", [i["dedupe"] for i in items])
+        manual_item = next(i for i in items if i["dedupe"] == f"action:{manual}:failed")
+        self.assertTrue(manual_item["sections"][0][1].startswith("A supervised fix (security_watch_runner.py fix)"))
+        self.assertTrue(notify.subject_line(items).startswith("Security watch: 2 automatic fixes failed — "))
+
     def test_reopened_finding_is_notified_again(self):
         sent = []
         finding = _finding()
@@ -430,7 +451,7 @@ class NotifyTests(_StoreCase):
         self.assertTrue(notify.send_urgent(items, store=self.store, policy=self.policy, now=NOW,
                                            send=lambda *a: sent.append(a)))
         subject, body, _ = sent[0]
-        self.assertEqual(subject, "Security watch: 30 still vulnerable, 1 automatic fixes paused — kev-critical")
+        self.assertEqual(subject, "Security watch: 30 still vulnerable, automatic fixes paused — kev-critical")
         self.assertIn("+6 more in tonight's steward report", body)
         self.assertLess(body.index("kev-critical"), body.index("kev-high"))
         self.assertLess(body.index("kev-high"), body.index("p00"))
@@ -452,7 +473,7 @@ REPORT_KEYS = {"schema", "generated_at", "mode", "breaker", "sources", "findings
 STOPGAP_KEYS = {"id", "component", "cves", "description", "since", "remove", "doc", "status"}
 FINDING_KEYS = {"key", "component", "exposure", "package", "version", "fixed", "fix_available", "cves",
                 "advisories", "kev", "zero_wire", "severity", "summary", "reach", "urgency", "reasons",
-                "first_seen", "status"}
+                "first_seen", "status", "other_packages"}
 
 
 class ReportTests(_StoreCase):

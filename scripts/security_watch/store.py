@@ -218,6 +218,8 @@ def finding_from_dict(data: dict[str, Any]) -> Finding:
     for name in ("advisory_ids", "cves", "fixed_versions", "zero_wire", "reasons"):
         if name in fields:
             fields[name] = list(fields[name] or [])
+    if "other_packages" in fields:
+        fields["other_packages"] = [dict(o) for o in fields["other_packages"] or []]
     return Finding(**fields)
 
 
@@ -246,6 +248,7 @@ def plan_from_dict(data: dict[str, Any]) -> Plan:
         if name in fields:
             fields[name] = list(fields[name] or [])
     fields["state"] = dict(fields.get("state") or {})
+    fields["addressed"] = {str(k): list(v) for k, v in (fields.get("addressed") or {}).items()}
     return Plan(**fields)
 
 

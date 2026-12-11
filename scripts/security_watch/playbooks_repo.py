@@ -11,7 +11,7 @@ version):
                  the pinned and the new image are both checked against OSV during planning
   go-builder     Dockerfile ``FROM golang:<X.Y.Z>-<variant>[@sha256:...]`` bump
   go-toolchain   go.mod ``toolchain go<X.Y.Z>`` bump
-  go-module      ``go get <module>@v<fixed>`` + ``go mod tidy``
+  go-module      ``go get <module>@v<fixed>`` per module still below its fix + ``go mod tidy``
   pip-pin        requirements.txt ``name==<fixed>`` bump
   ruby-version   ``.ruby-version``, Dockerfile ``ARG RUBY_VERSION`` and the component's
                  ``ruby_version_mentions`` moved to the fixed Ruby on the same minor line, once
@@ -1045,17 +1045,12 @@ class RepoPrPlaybook:
         if not froms:
             return Refusal(self.id, spec.id, f"{spec.repo}/{path} has no FROM golang:<X.Y.Z> line")
         current, variant = froms[0]["version"], froms[0]["variant"]
-        need = None
-        for finding in group:
-            fixed = _same_line_fixed(finding.fixed_versions, current)
-            if fixed is None:
-                line = ".".join(map(str, _minor_line(current)))
-                return Refusal(self.id, spec.id,
-                               f"{finding.group}: no fixed Go release on the {line} line "
-                               f"(fixed: {', '.join(finding.fixed_versions)})")
-            need = _max_version(need, fixed)
+        split = self._same_line(group, spec, current)
+        if isinstance(split, Refusal):
+            return split
+        covered, need, skipped = split
         if not _vlt(current, need):
-            return {"deploy_only": True, "fixed_version": need,
+            return {"deploy_only": True, "fixed_version": need, "findings": covered, "skipped": skipped,
                     "stale": f"{path} already builds with golang {current}, fix {need}"}
         tag = f"{need}-{variant}" if variant else need
         try:
@@ -1075,7 +1070,28 @@ class RepoPrPlaybook:
         return {"target": f"{spec.id}: {path} golang {current} -> {need}", "path": path,
                 "params": {"version": need, "digest": digest if pinned else None},
                 "step": f"FROM golang:{tag}{'@' + digest if pinned else ''} in {path} (stage names kept)",
-                "fixed_version": need, "published": published}
+                "fixed_version": need, "published": published, "findings": covered, "skipped": skipped}
+
+    def _same_line(self, group, spec, current):
+        """(findings with a fixed Go release on ``current``'s minor line, the highest such fix,
+        notes for the rest), or a Refusal when none has one.  A finding fixed only on a newer
+        line (CVE-2026-97050: 1.27.5, nothing on 1.26) no longer blocks the same-line fix of
+        its siblings; it stays open with its own refusal."""
+        line = ".".join(map(str, _minor_line(current)))
+        covered: list[Finding] = []
+        skipped: list[str] = []
+        need = None
+        for finding in group:
+            fixed = _same_line_fixed(finding.fixed_versions, current)
+            if fixed is None:
+                skipped.append(f"{finding.group}: no fixed Go release on the {line} line "
+                               f"(fixed: {', '.join(finding.fixed_versions)})")
+                continue
+            covered.append(finding)
+            need = _max_version(need, fixed)
+        if not covered:
+            return Refusal(self.id, spec.id, skipped[0])
+        return covered, need, skipped
 
     def _plan_go_toolchain(self, group, spec, ctx, read):
         text = read("go.mod")
@@ -1084,22 +1100,17 @@ class RepoPrPlaybook:
         current = _go_mod_toolchain(text)
         if current is None:
             return Refusal(self.id, spec.id, f"{spec.repo}/go.mod has no toolchain line")
-        need = None
-        for finding in group:
-            fixed = _same_line_fixed(finding.fixed_versions, current)
-            if fixed is None:
-                line = ".".join(map(str, _minor_line(current)))
-                return Refusal(self.id, spec.id,
-                               f"{finding.group}: no fixed Go release on the {line} line "
-                               f"(fixed: {', '.join(finding.fixed_versions)})")
-            need = _max_version(need, fixed)
+        split = self._same_line(group, spec, current)
+        if isinstance(split, Refusal):
+            return split
+        covered, need, skipped = split
         if bump_go_toolchain(text, need) is None:
-            return {"deploy_only": True, "fixed_version": need,
+            return {"deploy_only": True, "fixed_version": need, "findings": covered, "skipped": skipped,
                     "stale": f"go.mod already uses toolchain go{current}, fix {need}"}
         published = proxy_release_time(GO_TOOLCHAIN_INFO_URL.format(version=need), ctx.fetch)
         return {"target": f"{spec.id}: go.mod toolchain go{current} -> go{need}", "path": "go.mod",
                 "params": {"version": need}, "step": f"set toolchain go{need} in go.mod",
-                "fixed_version": need, "published": published}
+                "fixed_version": need, "published": published, "findings": covered, "skipped": skipped}
 
     def _plan_go_module(self, group, spec, ctx, read):
         text = read("go.mod")
@@ -1149,7 +1160,8 @@ class RepoPrPlaybook:
             key=model.parse_iso)
         return {"target": f"{spec.id}: go.mod " + ", ".join(f"{m} v{required[m]} -> v{v}" for m, v in pairs),
                 "path": "go.mod", "params": {"modules": [list(p) for p in pairs]},
-                "step": "go get " + " ".join(f"{m}@v{v}" for m, v in pairs) + " && go mod tidy",
+                "step": "go get, one module at a time and only while still below its fix: "
+                        + " ".join(f"{m}@v{v}" for m, v in pairs) + "; then go mod tidy",
                 "fixed_version": modules[bumped[0].package.name], "published": published,
                 "findings": findings, "skipped": skipped}
 
@@ -1471,13 +1483,7 @@ class RepoPrPlaybook:
         if edit == "ruby-version":
             return self._apply_ruby_version(params, tmp)
         if edit == "go-module":
-            argv = ["go", "get", *(f"{m}@v{v}" for m, v in params.get("modules", []))]
-            for command in (argv, ["go", "mod", "tidy"]):
-                result = ctx.run(command, timeout=600, cwd=str(tmp), env=_go_env())
-                if result.returncode != 0:
-                    return [], f"{' '.join(command[:2])} failed: {_tail(result)}"
-            files = ["go.mod"] + (["go.sum"] if (tmp / "go.sum").exists() else [])
-            return files, ""
+            return self._apply_go_module(params, tmp, ctx)
         path = st["path"]
         target = tmp / path
         try:
@@ -1502,6 +1508,28 @@ class RepoPrPlaybook:
             return [], f"{edit} does not apply to origin/main:{path}"
         target.write_text(new)
         return [path], ""
+
+    def _apply_go_module(self, params: dict, tmp: Path, ctx) -> tuple[list[str], str]:
+        """``go get <module>@v<fixed>`` for each module still below its fix, one at a time, then
+        ``go mod tidy``.  A single ``go get`` of every exact version fails when one fix needs a
+        newer release of another listed module (homelab-backup, 2026-12-11: x/net v0.64.0
+        requires x/crypto v0.60.0, the plan named x/crypto v0.59.0); a module that an earlier
+        bump already raised to its fix or past it is skipped, so nothing is downgraded."""
+        go_mod = tmp / "go.mod"
+        for module, version in params.get("modules", []):
+            try:
+                have = _go_mod_required(go_mod.read_text(), module)
+            except OSError as exc:
+                return [], f"cannot read go.mod: {exc}"
+            if have is not None and not _semver_lt(have, version):
+                continue
+            result = ctx.run(["go", "get", f"{module}@v{version}"], timeout=600, cwd=str(tmp), env=_go_env())
+            if result.returncode != 0:
+                return [], f"go get {module}@v{version} failed: {_tail(result)}"
+        result = ctx.run(["go", "mod", "tidy"], timeout=600, cwd=str(tmp), env=_go_env())
+        if result.returncode != 0:
+            return [], f"go mod tidy failed: {_tail(result)}"
+        return ["go.mod"] + (["go.sum"] if (tmp / "go.sum").exists() else []), ""
 
     @staticmethod
     def _ruby_env(tmp: Path, ctx) -> dict[str, str]:

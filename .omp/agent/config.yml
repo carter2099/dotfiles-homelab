@@ -54,6 +54,9 @@ tui:
 github:
   enabled: true
 codexResets:
-  autoRedeem: "yes"
+  autoRedeem5h: yes
+  autoRedeemWeekly: yes
 update:
   auto: true
+claudeResets:
+  autoRedeem5h: yes

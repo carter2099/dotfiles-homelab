@@ -134,10 +134,20 @@ class Finding:
     reach: Reach | None = None
     urgency: str = URGENCY_NORMAL
     reasons: list[str] = field(default_factory=list)     # why this urgency (human readable)
+    # Further packages of this component matched by the same group: one finding carries one
+    # (primary) package, so these are what a fix for ``package`` alone leaves vulnerable.
+    # Each is {"ecosystem", "name", "version", "fixed": [...]}.
+    other_packages: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         return data
+
+    def package_names(self) -> set[tuple[str, str]]:
+        """(ecosystem, name) of the primary package and every other affected package."""
+        names = {(self.package.ecosystem, self.package.name)}
+        names.update((str(o.get("ecosystem", "")), str(o.get("name", ""))) for o in self.other_packages)
+        return names
 
 
 # --- remediation -------------------------------------------------------------
@@ -154,6 +164,10 @@ class Plan:
     release_published: str | None = None   # ISO publish time of the fix release, for the age rule
     fixed_version: str = ""         # exact fixed package version the plan installs (two-source rule)
     state: dict[str, Any] = field(default_factory=dict)  # playbook-private data carried to apply/advance
+    # finding key -> [ecosystem, name] of the package the plan fixes (set by act at plan time):
+    # verification counts a key whose rescan no longer lists that package as fixed by this
+    # action, even when the finding stays open for its other packages.
+    addressed: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass

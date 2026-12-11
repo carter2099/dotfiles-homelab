@@ -239,6 +239,23 @@ class ScanOsvTests(unittest.TestCase):
         keys = sorted(f.key for f in result.findings)
         self.assertEqual(keys, ["freshrss|CVE-2026-1050", f"freshrss|{CVE}"])
 
+    def test_one_advisory_on_two_packages_keeps_the_second_as_other_package(self):
+        # blog 2026-12-10: GO-2026-7051 names Go stdlib and golang.org/x/net; thruster carried both
+        # and the finding showed only stdlib, so a toolchain bump "failed" verification.
+        go = record("GO-2026-7051", affected("Go", "stdlib", "1.27.5"),
+                    affected("Go", "golang.org/x/net", "0.64.0"), aliases=["CVE-2026-97044"],
+                    summary="Excessive CPU consumption in IDNA processing in net/http")
+        stdlib, xnet = Package("Go", "stdlib", "1.27.4"), Package("Go", "golang.org/x/net", "0.62.0")
+        osv = FakeOSV([go], {("Go", "stdlib", "1.27.4"): [go["id"]],
+                             ("Go", "golang.org/x/net", "0.62.0"): [go["id"]]})
+        with FeedPatch():
+            result = scan.scan([inventory("blog", stdlib, xnet)], {}, store=FakeStore(), fetch=osv, now=NOW)
+        [finding] = result.findings
+        self.assertEqual((finding.key, finding.package), ("blog|CVE-2026-97044", stdlib))
+        self.assertEqual(finding.other_packages, [
+            {"ecosystem": "Go", "name": "golang.org/x/net", "version": "0.62.0", "fixed": ["0.64.0"]}])
+        self.assertEqual(finding.package_names(), {("Go", "stdlib"), ("Go", "golang.org/x/net")})
+
     def test_scan_caches_trimmed_records_for_the_queried_ecosystems(self):
         debian = self.debian_record()
         debian["affected"][1]["versions"] = ["1.1.0-2"]

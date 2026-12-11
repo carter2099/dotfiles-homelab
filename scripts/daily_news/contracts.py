@@ -471,6 +471,7 @@ def record_referenced_urls(
     topic: dict,
     fresh: list[dict],
     run_dir: Path,
+    known: dict[str, list[str]] | None = None,
 ) -> None:
     """Record canonical/related links from each selected story for later topics.
 
@@ -478,8 +479,9 @@ def record_referenced_urls(
     load_cross_topic_urls merges these into later topics' blocked set so the
     same event under a different URL is not curated twice (digest-quality audit
     2026-08-26: the OpenAI Jalapeño announcement ran in ai-tech via TechCrunch
-    and in ai-hardware via the OpenAI page). Best-effort: a failed fetch simply
-    contributes no links and never fails the run.
+    and in ai-hardware via the OpenAI page). ``known`` maps story URLs whose
+    links Phase 6 already collected, so those pages are not fetched twice.
+    Best-effort: a failed fetch simply contributes no links and never fails the run.
     """
     output_path = run_dir / "referenced-urls.json"
     if not fresh:
@@ -488,12 +490,15 @@ def record_referenced_urls(
         except OSError:
             pass
         return
+    known = known or {}
+
+    def links(story: dict) -> list[str]:
+        url = story.get("url", "")
+        return list(known[url]) if url in known else collect_referenced_urls(url)
+
     with ThreadPoolExecutor(max_workers=2) as pool:
         records = list(pool.map(
-            lambda s: {
-                "url": s.get("url", ""),
-                "referenced_urls": collect_referenced_urls(s.get("url", "")),
-            },
+            lambda s: {"url": s.get("url", ""), "referenced_urls": links(s)},
             fresh,
         ))
     data = {
@@ -563,7 +568,19 @@ def recent_coverage_match(url: str, covered: set[str], dateless_index: dict[str,
     dateless = dateless_coverage_key(key)
     return dateless_index.get(dateless, "") if dateless else ""
 
-def load_recent_coverage_ledger(digests_root: Path, today: date, days: int) -> set[str]:
+def cited_recent_coverage(
+    referenced_urls: list[str], covered: set[str], dateless_index: dict[str, str]
+) -> tuple[str, str]:
+    """Return (cited URL, ledger key) of the first citation already covered, else ("", "")."""
+    for url in referenced_urls:
+        matched = recent_coverage_match(url, covered, dateless_index)
+        if matched:
+            return url, matched
+    return "", ""
+
+def load_recent_coverage_ledger(
+    digests_root: Path, today: date, days: int, *, include_referenced: bool = True
+) -> set[str]:
     """Collect canonical URLs any section covered in the previous `days` days.
 
     One ledger spans every category so a story cannot repeat under a different
@@ -575,7 +592,10 @@ def load_recent_coverage_ledger(digests_root: Path, today: date, days: int) -> s
          another outlet's report of it is blocked (authoritative; run dirs are
          auto-cleaned after 14 days);
       2. <category>/<date>/referenced-urls.json — canonical/source links the
-         covered articles cited, so the same event under another URL is blocked;
+         covered articles cited, so the same event under another URL is blocked
+         (skipped when ``include_referenced`` is False: Phase 6 matches a
+         candidate's own citations only against the covered articles, because
+         two different stories may cite one generic page);
       3. <category>/<date>.md — archived Phase 9 Markdown links, only when the
          structured curated artifact is missing or unreadable.
     """
@@ -604,7 +624,7 @@ def load_recent_coverage_ledger(digests_root: Path, today: date, days: int) -> s
                 pass
             referenced = digest_dir / day_str / "referenced-urls.json"
             try:
-                ref_data = json.loads(referenced.read_text())
+                ref_data = json.loads(referenced.read_text()) if include_referenced else {}
                 if ref_data.get("schema_version") == REFERENCED_URLS_SCHEMA_VERSION:
                     for entry in ref_data.get("stories", []):
                         add(entry.get("url", ""))

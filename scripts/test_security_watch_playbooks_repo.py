@@ -365,6 +365,29 @@ class PlanTests(TempHomeTestCase):
         self.assertFalse(result.alert)
         self.assertIn("release date", result.reason)
 
+    def test_go_builder_fixes_what_its_line_can_and_lists_the_rest(self):
+        # 2026-12-10: CVE-2026-97050 had no 1.26 fix, and the whole beatz group (five findings
+        # fixed in 1.26.12) was refused instead of bumped.
+        def responder(argv, kw):
+            return (0, BEATZ_DOCKERFILE) if "show" in argv else None
+
+        def fetch(url, **kw):
+            if url.endswith(".info"):
+                return json_response(url, {"Version": "v0.0.1-go1.26.11.linux-amd64", "Time": RELEASE_TIME})
+            return json_response(url, {"name": "1.26.11-alpine", "digest": NEW_DIGEST})
+        same_line = finding("beatz", "Go", "stdlib", "1.26.10", ["1.26.11", "1.27.4"], group="GO-2026-4001")
+        newer_only = finding("beatz", "Go", "stdlib", "1.26.10", ["1.27.4"], group="GO-2026-4002")
+        result = RepoPrPlaybook().plan([same_line, newer_only], SPECS["beatz"],
+                                       make_ctx(FakeRun(responder), fetch))
+        self.assertIsInstance(result, Plan)
+        self.assertEqual(result.target, "beatz: Dockerfile golang 1.26.10 -> 1.26.11")
+        self.assertEqual(result.finding_keys, ["beatz|GO-2026-4001"])
+        self.assertEqual(result.state["not_addressed"],
+                         ["GO-2026-4002: no fixed Go release on the 1.26 line (fixed: 1.27.4)"])
+        only = RepoPrPlaybook().plan([newer_only], SPECS["beatz"], make_ctx(FakeRun(responder), fetch))
+        self.assertIsInstance(only, Refusal)
+        self.assertEqual(only.reason, "GO-2026-4002: no fixed Go release on the 1.26 line (fixed: 1.27.4)")
+
 
 CRYPTO = "golang.org/x/crypto"
 PSEUDO = "0.58.1-0.20261009181718-" + "2f1f" * 3
@@ -611,6 +634,31 @@ class ApplyTests(TempHomeTestCase):
         outcome = RepoPrPlaybook(script_run=FakeRun()).apply(plan, make_ctx(run))
         self.assertEqual(outcome.status, "pending", outcome.detail)
         self.assertEqual([argv for argv, _ in run.find("go", "get")], [["go", "get", f"{CRYPTO}@v{PSEUDO}"]])
+
+    def test_go_modules_are_raised_one_at_a_time_and_never_downgraded(self):
+        # homelab-backup 2026-12-11 (action #109): one `go get` of x/crypto@v0.59.0 and
+        # x/net@v0.64.0 failed because x/net v0.64.0 requires x/crypto v0.60.0.
+        text, net_mod = "golang.org/x/text", "golang.org/x/net"
+        plan = backup_plan()
+        plan.state["params"] = {"modules": [[CRYPTO, "0.59.0"], [net_mod, "0.64.0"], [text, "0.30.0"]]}
+        base = self.backup_responder()
+
+        def respond(argv, kw):
+            if argv == ["go", "get", f"{net_mod}@v0.64.0"]:
+                # MVS raises x/crypto and x/text past their own fixes
+                (self.worktree / "go.mod").write_text(BACKUP_GO_MOD.replace(
+                    f"{CRYPTO} v0.57.0", f"{CRYPTO} v0.60.0\n\t{net_mod} v0.64.0\n\t{text} v0.31.0"))
+                return None
+            if argv == ["go", "get", f"{CRYPTO}@v0.59.0"]:
+                (self.worktree / "go.mod").write_text(BACKUP_GO_MOD.replace(f"{CRYPTO} v0.57.0", f"{CRYPTO} v0.59.0"))
+                return None
+            return base(argv, kw)
+        run = FakeRun(respond)
+        outcome = RepoPrPlaybook(script_run=FakeRun()).apply(plan, make_ctx(run))
+        self.assertEqual(outcome.status, "pending", outcome.detail)
+        self.assertEqual([argv for argv, _ in run.find("go", "get")],
+                         [["go", "get", f"{CRYPTO}@v0.59.0"], ["go", "get", f"{net_mod}@v0.64.0"]])
+        self.assertEqual(len(run.find("go", "mod", "tidy")), 1)
 
 
 def backup_plan():

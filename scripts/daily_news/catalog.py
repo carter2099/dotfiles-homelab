@@ -57,12 +57,18 @@ EDITORIAL_SIGNIFICANCE_RUBRIC_SHARED = (
 )
 
 EDITORIAL_SIGNIFICANCE_RUBRIC_SPECIFIC: dict[str, str] = {
+    # Open-weight generations and AI-access bills are high (Carter, 2026-12-10): the first
+    # open-weight Qwen4 model ran 7th on the 12-04 section page as medium, and the House
+    # SAFE AI Act draft (12-02) and TRACE Act (12-09) were never found.
     "ai-tech": (
         "PER-TOPIC EDITORIAL SIGNIFICANCE:\n"
-        "- high: Major model release (GPT/Claude-tier), $100M+ funding, landmark regulation, "
-        "significant breach.\n"
+        "- high: Major model release (GPT/Claude-tier, or the first open-weight release of a new "
+        "generation from a leading open-weight model family), $100M+ funding, landmark regulation, "
+        "a bipartisan or leadership-backed national bill, draft or rule that would restrict how AI "
+        "models are built, released, or accessed, significant breach.\n"
         "- medium: New tool/feature from known player, $10M+ round, research paper with "
-        "practical impact, notable acquisition.\n"
+        "practical impact, notable acquisition, other open-weight model releases, other AI "
+        "bills and rules.\n"
         "- low: Minor version bumps, small rounds, speculative reports, "
         "\"X announced they will announce\".\n"
     ),
@@ -159,8 +165,8 @@ TOPICS: dict[str, dict[str, Any]] = {
             {
                 "id": "industry-community",
                 "prompt": (
-                    "Search for AI industry news, funding announcements, policy/regulation, major "
-                    "company moves, and notable community discussions from the last 24 hours. "
+                    "Search for AI industry news, funding announcements, major company moves, "
+                    "and notable community discussions from the last 24 hours. "
                     "Check TechCrunch, The Verge, Ars Technica, Hacker News, and Reddit r/MachineLearning.\n\n"
                     "For each story found, record from the web_search results:\n"
                     "- Title\n"
@@ -168,7 +174,32 @@ TOPICS: dict[str, dict[str, Any]] = {
                     "- Source domain\n"
                     "- Publication date (from the search evidence, ISO format if available)\n"
                     "- 1-2 sentence factual summary\n"
-                    "- Category: Industry News, Policy, Funding, or Community\n"
+                    "- Category: Industry News, Funding, or Community\n"
+                    "- Editorial significance (consequence only, never popularity): high / medium / low\n\n"
+                    "Prioritize stories from today. Only include stories web_search actually "
+                    "returned. If a search result lacks enough evidence, skip it. "
+                    "Avoid low-quality aggregators (e.g. buildfastwithai.com) that repackage other outlets' content."
+                ),
+            },
+            {
+                "id": "policy-regulation",
+                "prompt": (
+                    "Search for AI and technology policy news from the last 24 hours: bills "
+                    "introduced or released as drafts in the U.S. Congress, U.S. state "
+                    "legislatures, and other countries' legislatures; executive orders; agency "
+                    "and regulator rules; enforcement actions; court rulings; and export controls. "
+                    "Run separate searches for AI bills introduced or released as drafts in the "
+                    "U.S. Congress; for bills and rules on open-weight or open-source AI models, "
+                    "including who may publish, access, or download them; for U.S. state AI laws; "
+                    "and for AI rules outside the U.S. Check Politico, Axios, Semafor, Nextgov/FCW, "
+                    "The Hill, Roll Call, Reuters, and lawmakers' and agencies' official press releases.\n\n"
+                    "For each story found, record from the web_search results:\n"
+                    "- Title\n"
+                    "- URL (the exact URL returned by web_search — do not guess or construct)\n"
+                    "- Source domain\n"
+                    "- Publication date (from the search evidence, ISO format if available)\n"
+                    "- 1-2 sentence factual summary\n"
+                    "- Category: Policy\n"
                     "- Editorial significance (consequence only, never popularity): high / medium / low\n\n"
                     "Prioritize stories from today. Only include stories web_search actually "
                     "returned. If a search result lacks enough evidence, skip it. "

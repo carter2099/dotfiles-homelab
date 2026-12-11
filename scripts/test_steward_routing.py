@@ -346,6 +346,20 @@ class DocFixTests(SandboxTest):
         self.assertEqual(row["status"], "failed")
         self.assertEqual(self.sb.doc.read_bytes(), before)
 
+    def test_unparseable_recheck_is_retried_once(self):
+        # 2026-12-09: the tool-less re-check answered with tool-call text, so a correct doc
+        # fix was dropped. One retry with the parse error recovers it.
+        replies = iter(['<invoke name="read"><parameter name="path">x</parameter></invoke>',
+                        PASS_JSON])
+        def flaky(prompt, model=None, mode=None, *, tools):
+            self.sb.model_calls.append({"prompt": prompt})
+            return next(replies)
+        row = self.one("docs-accuracy", self.doc_fix(), omp_call=flaky)
+        self.assertEqual(row["status"], "done", row)
+        self.assertEqual(len(self.sb.model_calls), 2)
+        self.assertIn("could not be used", self.sb.model_calls[1]["prompt"])
+        self.assertIn("03:00 UTC", self.sb.doc.read_text())
+
     def test_doc_fix_refuses_to_document_a_broken_system(self):
         before = self.sb.doc.read_bytes()
         self.sb.model_reply = SYSTEM_BROKEN_JSON
