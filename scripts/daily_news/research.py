@@ -1545,11 +1545,25 @@ def _distinctive_event_terms_match(story: dict, item: dict, frequency: Any, stor
     )
 
 
+# Title-case headlines capitalize every word, so attention_match.entity_tokens
+# also returns deal vocabulary and amounts ("Raises $100M Series B at $1B
+# Valuation"). Those words name no company, product or person and never make
+# two records one event on their own (12-08/09 AI & Tech: DatologyAI's $100M
+# Series B was dropped as Viktor's $100M Series B).
+_GENERIC_DEAL_WORDS = frozenset(
+    "raise raised raising funding fund round serie seed valuation valued value "
+    "investment invest investor led backed ipo acquire acquired acquisition "
+    "merger deal startup unicorn stake".split()
+)
+_BARE_AMOUNT_WORD = re.compile(r"\d+[a-z]{0,2}")
+
+
 def _shares_named_entity(item: dict, story_text: str) -> bool:
     """``item``'s title, event or event terms name an entity the story's reported text names.
 
     Entities are attention_match.entity_tokens (capitalized or alphanumeric
-    words: companies, products, people). Shared category vocabulary alone
+    words: companies, products, people), excluding deal vocabulary and bare
+    amounts (_GENERIC_DEAL_WORDS, _BARE_AMOUNT_WORD). Shared category vocabulary alone
     ("open-weight", "frontier model") never makes two launches one event
     (12-02/05 AI & Tech: MiniMax M4 was dropped as Amazon's Ergo 1.0 launch).
     """
@@ -1561,7 +1575,8 @@ def _shares_named_entity(item: dict, story_text: str) -> bool:
                             if isinstance(term, str))])
 
     def entities(text: str) -> set[str]:
-        return _event_tokens(" ".join(sorted(attention_match.entity_tokens(text))))
+        return {word for word in _event_tokens(" ".join(sorted(attention_match.entity_tokens(text))))
+                if word not in _GENERIC_DEAL_WORDS and not _BARE_AMOUNT_WORD.fullmatch(word)}
 
     return bool(entities(item_text) & entities(story_text))
 
@@ -1597,8 +1612,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     Event terms never match a summary sentence that previews a later development
     (a future marker or a date after the story's day) unless every such date is
     also after the candidate's: the story set that event up, it did not report it.
-    The wording tests (news_publish._same_event and the event-terms match)
-    also require a shared named entity (_shares_named_entity).
+    The wording tests (news_publish._same_event, the event-terms match and the
+    restatement) also require a shared named entity (_shares_named_entity).
     """
     from news_publish import _same_event, _story_event_tokens
 
@@ -1615,7 +1630,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
         return False
     if not _shares_distinctive_figures(story, item):
         story_text = _reported_event_text(story, story_day, item_day)
-        if _restates_published_event(story, item, frequency, story_text):
+        if (_shares_named_entity(item, story_text)
+                and _restates_published_event(story, item, frequency, story_text)):
             return True
         if (_same_security_incident(story, item, frequency)
                 and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):

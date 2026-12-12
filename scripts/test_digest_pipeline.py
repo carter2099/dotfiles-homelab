@@ -1185,6 +1185,39 @@ def test_cross_day_wording_dedup_requires_shared_named_entity() -> None:
           "Ergo re-report no longer matched the published Ergo story")
 
 
+def test_cross_day_dedup_ignores_shared_funding_wording() -> None:
+    """Two companies' same-size funding rounds are different events.
+
+    Regression for 2026-12-08/09 AI & Tech: DatologyAI's $100M Series B was
+    rejected as Viktor's $100M Series B; title case made "Raises", "Series",
+    "Valuation" and "$100M" look like shared named entities.
+    """
+    from news_publish import _frequency_of
+
+    viktor = {
+        "title": "Viktor, the AI Coworker Living in Slack, Raises $100M Series B at a $2B Valuation",
+        "event": "Viktor raises $100M Series B led by DST Global at a $2B valuation",
+        "summary": "Warsaw-based Viktor, an AI coworker that lives in Slack, raised a $100M "
+                   "Series B led by DST Global at a $2B valuation.",
+        "url": "https://en.wowtale.net/2026/12/08/236320/",
+        "editorial_significance": "high", "date_published": "2026-12-08",
+    }
+    datology = {
+        "title": "DatologyAI Raises $100M Series B at $1B Valuation",
+        "event": "DatologyAI raises $100M Series B at a $1B valuation",
+        "event_terms": ["DatologyAI", "$100M Series B"],
+        "url": "https://www.datologyai.com/blog/series-b",
+        "editorial_significance": "high", "date_published": "2026-12-09",
+    }
+    frequency = _frequency_of([{"fresh": [viktor, datology]}])
+    check(not research._cross_day_same_event(viktor, datology, frequency, date(2026, 12, 9)),
+          "DatologyAI's Series B matched Viktor's on funding wording")
+    rerun = {**viktor, "title": "Slack AI coworker Viktor raises $100M Series B",
+             "url": "https://news.example/viktor-series-b", "date_published": "2026-12-09"}
+    check(research._cross_day_same_event(viktor, rerun, frequency, date(2026, 12, 9)),
+          "Viktor re-report no longer matched the published Viktor story")
+
+
 def test_recent_coverage_blocks_redated_url_of_same_article() -> None:
     """A publisher re-dating a covered article's URL cannot re-run the story.
 
@@ -4718,6 +4751,7 @@ def main() -> None:
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,
         test_cross_day_wording_dedup_requires_shared_named_entity,
+        test_cross_day_dedup_ignores_shared_funding_wording,
         test_recent_coverage_blocks_redated_url_of_same_article,
         test_recent_publication_blocks_repeat_named_by_event_terms,
         test_recent_publication_blocks_event_terms_repeat_beyond_date_gap,
