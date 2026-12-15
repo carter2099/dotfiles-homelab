@@ -767,6 +767,60 @@ def test_recent_publication_blocks_same_event_without_shared_keys() -> None:
         check("previous" in rejected["rejection_reason"], rejected)
 
 
+def test_roundup_evidence_key_does_not_bridge_distinct_events() -> None:
+    """A roundup that is Jev-"same" to two events does not make one a repeat of the other.
+
+    Regression for 2026-12-11/12 Gaming: an Economic Times Game Awards winners
+    roundup, stored as a same-event key of the 12-11 winners story, rejected the
+    separate Witcher 4 reveal, which was then never published.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        today = "2026-12-12"
+        run_dir = root / catalog.TOPICS["gaming"]["category"] / today
+        run_dir.mkdir(parents=True)
+        roundup = "economictimes.indiatimes.com/news/the-game-awards-2026-winners-full-list/articleshow/1"
+        winners = "https://www.polygon.com/game-awards-2026-winners-clair-obscur-goty"
+        winners_story = {
+            "title": "The Game Awards 2026 winners: Clair Obscur Expedition 33 takes Game of the Year",
+            "event": "Clair Obscur Expedition 33 wins Game of the Year at The Game Awards 2026",
+            "url": winners, "editorial_significance": "high", "date_published": "2026-12-11",
+            "attention": {"status": "ok", "evidence": {"same_event_keys": [roundup]}},
+        }
+        curated = root / catalog.TOPICS["gaming"]["category"] / "2026-12-11"
+        curated.mkdir(parents=True)
+        (curated / "06-curated.json").write_text(json.dumps({"fresh": [winners_story]}))
+        published = root / "news" / "publications" / "2026-12-11"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['gaming']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [winners_story],
+        }))
+        witcher = "https://wccftech.com/the-witcher-4-tga-2026-trailer-lady-gaga-2028/"
+        repeat = "https://example.com/2026/12/11/clair-obscur-sweeps-ceremony"
+        fresh = [
+            {"title": "The Witcher 4 trailer casts Lady Gaga as Aurelia, targets 2028",
+             "event": "CD Projekt Red reveals The Witcher 4 trailer with Lady Gaga, aiming for 2028",
+             "event_terms": ["The Witcher 4", "Lady Gaga", "Aurelia"],
+             "url": witcher, "editorial_significance": "high", "date_published": "2026-12-12",
+             "attention": {"status": "ok", "evidence": {"same_event_keys": [
+                 contracts.coverage_key(witcher), roundup]}}},
+            {"title": "Clair Obscur sweeps the ceremony",
+             "event": "Sandfall's Clair Obscur collects nine trophies",
+             "event_terms": ["Clair Obscur", "Sandfall"],
+             "url": repeat, "editorial_significance": "high", "date_published": "2026-12-11",
+             "attention": {"status": "ok", "evidence": {"same_event_keys": [
+                 contracts.coverage_key(repeat), roundup]}}},
+        ]
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(catalog.TOPICS["gaming"], fresh, run_dir)
+        check([item["url"] for item in queue] == [witcher], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == repeat, rejected)
+        (ignored,) = artifact["recent_coverage_bridge_ignored"]
+        check(ignored["url"] == witcher and ignored["ignored_key"] == roundup, ignored)
+
+
 def test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics() -> None:
     """Cross-day headline matching rejects re-publications, not new developments.
 
@@ -4743,6 +4797,7 @@ def main() -> None:
         test_recent_coverage_blocks_same_event_from_new_outlet,
         test_cross_topic_blocks_earlier_sections_same_event_evidence,
         test_recent_publication_blocks_same_event_without_shared_keys,
+        test_roundup_evidence_key_does_not_bridge_distinct_events,
         test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics,
         test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog,
         test_cross_day_wording_dedup_rejects_security_incident_rereport,

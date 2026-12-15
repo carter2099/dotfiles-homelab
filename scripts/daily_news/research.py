@@ -23,6 +23,7 @@ from .catalog import *
 from .contracts import *
 from .runtime import *
 from . import runtime
+from .contracts import _same_event_evidence_keys
 
 _UPSTREAM_OUTAGE: bool = False
 _RESEARCH_FAILURES: list[str] = []
@@ -1669,8 +1670,7 @@ def _continues_published_event(story: dict, item: dict, frequency: Any) -> bool:
     attention.DECISIVE_MAX_PROBABILITY, and an event term of ``item`` whose
     entity tokens are all corpus-rare and which appears in ``story``'s title or event.
     """
-    from news_publish import (EVENT_MIN_SHARED_TOKENS, EVENT_MIN_TOKEN_OVERLAP,
-                              _event_tokens, _story_event_tokens)
+    from news_publish import EVENT_MIN_SHARED_TOKENS, EVENT_MIN_TOKEN_OVERLAP, _story_event_tokens
 
     answers = (item.get("jev_importance") or {}).get("answers") or {}
     continuing, decisive = answers.get("continuing"), answers.get("decisive")
@@ -1686,17 +1686,53 @@ def _continues_published_event(story: dict, item: dict, frequency: Any) -> bool:
     if (len(shared) < EVENT_MIN_SHARED_TOKENS
             or len(shared) / min(len(story_tokens), len(item_tokens)) < EVENT_MIN_TOKEN_OVERLAP):
         return False
+    return _names_rare_event_term(story, _rare_event_terms(item, frequency))
+
+
+def _rare_event_terms(item: dict, frequency: Any) -> list[str]:
+    """``item``'s quantity-normalized event terms whose entity tokens are all corpus-rare."""
+    from news_publish import _event_tokens
+
     counts, documents = frequency
     rare_limit = max(2, documents // 100)
-    story_text = _normalize_quantities(f"{story.get('title') or ''} {story.get('event') or ''}")
+    rare: list[str] = []
     for term in item.get("event_terms") or []:
         if not isinstance(term, str):
             continue
         tokens = _event_tokens(" ".join(sorted(attention_match.entity_tokens(term))))
-        if (tokens and all(counts[token] <= rare_limit for token in tokens)
-                and attention_match.terms_all_present([_normalize_quantities(term)], story_text, 1)):
-            return True
-    return False
+        if tokens and all(counts[token] <= rare_limit for token in tokens):
+            rare.append(_normalize_quantities(term))
+    return rare
+
+
+def _names_rare_event_term(story: dict, rare_terms: list[str]) -> bool:
+    """One of ``rare_terms`` appears in ``story``'s title or event."""
+    story_text = _normalize_quantities(f"{story.get('title') or ''} {story.get('event') or ''}")
+    return any(attention_match.terms_all_present([term], story_text, 1) for term in rare_terms)
+
+
+# A roundup article (an awards-winners list, "everything announced") is Jev-"same"
+# to every event it lists, so it can bridge two different events through the
+# recent-coverage ledger (12-11/12 Gaming: an Economic Times Game Awards winners
+# roundup, a same-event key of the 12-11 winners story, rejected the separate
+# Witcher 4 reveal). A single ledger key that a published story holds only as
+# same-event evidence (never as its own URL) does not make a candidate a repeat
+# when the candidate has corpus-rare event terms and none of them appears in
+# that story's title or event.
+def _unsupported_evidence_bridge(
+    item: dict, matched: list[str], evidence_owners: dict[str, list[dict]],
+    published_keys: set[str], frequency: Any,
+) -> bool:
+    """``matched`` is one evidence-only ledger key whose owners never name ``item``'s rare terms."""
+    if len(matched) != 1 or matched[0] in published_keys:
+        return False
+    owners = evidence_owners.get(matched[0])
+    if not owners:
+        return False
+    rare_terms = _rare_event_terms(item, frequency)
+    if not rare_terms:
+        return False
+    return not any(_names_rare_event_term(owner, rare_terms) for owner in owners)
 
 
 @runtime.track_phase_failure("rank")
@@ -1741,9 +1777,10 @@ def phase_3_rank(
             "research_findings": runtime.canonical_fingerprint(research_findings),
             "covered_urls": sorted(recent_coverage),
             "covered_stories": runtime.canonical_fingerprint([
-                {key: story.get(key, "") for key in (
+                {**{key: story.get(key, "") for key in (
                     "url", "title", "event", "summary", "date_published", "date_confirmed",
-                    "edition_date")}
+                    "edition_date")},
+                 "same_event_evidence": sorted(_same_event_evidence_keys(story))}
                 for story in recent_stories
             ]),
             "issue_date": issue_date.isoformat(),
@@ -1766,6 +1803,7 @@ def phase_3_rank(
             "continuation_dedup_sections": sorted(attention.CONTINUATION_SECTIONS),
             "continuing_min_probability": attention.CONTINUING_MIN_PROBABILITY,
             "decisive_max_probability": attention.DECISIVE_MAX_PROBABILITY,
+            "evidence_bridge_needs_rare_term": True,
         },
     )
     state, cached = runtime.begin_or_load_phase(
@@ -1818,12 +1856,28 @@ def phase_3_rank(
     # /2026/10/17/<slug>) defeats exact key matches and often the wording test.
     recent_dateless = dateless_coverage_index(recent_coverage)
     continuation_dedup = topic["web_slug"] in attention.CONTINUATION_SECTIONS
+    published_keys = {coverage_key(story.get("url", "")) for story in recent_stories}
+    evidence_owners: dict[str, list[dict]] = {}
+    for story in recent_stories:
+        for key in _same_event_evidence_keys(story):
+            evidence_owners.setdefault(key, []).append(story)
+    evidence_bridge_ignored: list[dict] = []
 
     def _repeat_of(item: dict) -> dict | None:
         """Rejection record when ``item`` repeats covered or already-selected coverage."""
         evidence = (item.get("attention") or {}).get("evidence") or {}
         keys = set(evidence.get("same_event_keys") or [])
         matched = sorted(keys & recent_coverage)
+        if _unsupported_evidence_bridge(item, matched, evidence_owners, published_keys,
+                                        event_frequency):
+            evidence_bridge_ignored.append({
+                "url": item.get("url", ""), "title": item.get("title", ""),
+                "ignored_key": matched[0],
+                "owner_urls": [owner.get("url", "") for owner in evidence_owners[matched[0]]],
+            })
+            print(f"  [Phase 3 event dedup] ignored evidence-only key {matched[0]} for "
+                  f"{item.get('url', '')}: no rare event term in the covered story")
+            matched = []
         reason = f"same event covered in the previous {CROSS_DAY_DEDUP_DAYS} days"
         if not matched:
             matched = sorted(keys & other_topic_urls)
@@ -1955,6 +2009,7 @@ def phase_3_rank(
         "cross_topic_rejected": cross_topic_rejected,
         "recent_coverage_rejected": recent_coverage_rejected,
         "alternate_recent_coverage_rejected": alternate_rejected,
+        "recent_coverage_bridge_ignored": evidence_bridge_ignored,
         "paywall_substituted": paywall_substituted,
         "paywall_dropped": paywall_dropped,
         "outlet_substituted": outlet_substituted,
