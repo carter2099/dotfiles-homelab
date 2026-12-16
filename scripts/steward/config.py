@@ -150,6 +150,7 @@ RIG_REQUIRED_MODEL_IDS = (
     "gemma-4-12b-q6",
     "gemma-4-26b-q8",
     "bonsai-2-27b-pq2",
+    "qwen-4-35b-a3b-iq2",
 )
 # Resolves to libnvidia-ml.so.<driver version>; readable without the kernel module.
 RIG_NVIDIA_ML_LIBRARY = "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1"

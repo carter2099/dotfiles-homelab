@@ -42,3 +42,7 @@ providers:
         name: bonsai-2-27b-pq2
         reasoning: true
         contextWindow: 98304
+      - id: qwen-4-35b-a3b-iq2
+        name: qwen-4-35b-a3b-iq2
+        reasoning: true
+        contextWindow: 262144
