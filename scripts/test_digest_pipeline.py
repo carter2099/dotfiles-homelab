@@ -1067,6 +1067,90 @@ def test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities() -
         check(rejected["matched_story"]["url"] == original["url"], rejected)
 
 
+def test_cross_day_dedup_rejects_launch_naming_same_rare_product_phrase() -> None:
+    """Another outlet's report of a published launch naming the same rare product is a repeat.
+
+    Regression for 2026-12-15/16: Google's Gemini agent launch (Dec 14) ran in
+    AI & Tech, then again as the Agents lead from another outlet. "Gemini" and
+    "agent" are each common in the corpus; only the phrase "Gemini agent" is rare.
+    A different agent launch and a Gemini agent story outside the gap must pass.
+    """
+    from news_publish import _frequency_of
+
+    original = {
+        "title": "Google releases new Gemini agent, major Gemini Live upgrade",
+        "event": "Google released Gemini agent, a free agent in the Gemini app, and upgraded "
+                 "Gemini Live",
+        "summary": "Google released Gemini agent, a free agent in the Gemini app that prepares a "
+                   "daily briefing, flags tasks proactively and completes purchases with Google "
+                   "Pay inside hardware-isolated virtual machines.",
+        "url": "https://9to5google.com/2026/12/14/gemini-agent-gemini-live-upgrade/",
+        "editorial_significance": "high", "date_published": "2026-12-14",
+    }
+    repeat = {
+        "title": "'Gemini agent' in the Gemini app is a new continuous chat that works for you",
+        "event": "Google began rolling out Gemini agent with an Agent tab, a morning briefing and "
+                 "Google Pay purchases run on Agent Compute Engine",
+        "event_terms": ["Agent tab", "Agent Compute Engine", "morning briefing"],
+        "url": "https://www.androidguys.com/news/gemini-agent-gemini-app-continuous-chat/",
+        "editorial_significance": "high", "date_published": "2026-12-15",
+    }
+    other_agent = {
+        "title": "OpenAI launches ChatGPT agent with Gmail and Calendar access",
+        "event": "OpenAI released ChatGPT agent, which can act in Gmail and Google Calendar",
+        "url": "https://wire.example/article/openai-chatgpt-agent-gmail",
+        "editorial_significance": "high", "date_published": "2026-12-15",
+    }
+    fillers = [
+        {"title": "Gemini app adds Deep Research agent mode for Workspace users",
+         "event": "Google added a Deep Research agent mode to the Gemini app for Workspace",
+         "url": "https://wire.example/article/gemini-deep-research-agent-mode",
+         "date_published": "2026-12-10"},
+        {"title": "Gemini in Chrome gains an autonomous browsing agent",
+         "event": "Google shipped an autonomous browsing agent for Gemini in Chrome",
+         "url": "https://wire.example/article/gemini-chrome-browsing-agent",
+         "date_published": "2026-12-09"},
+        {"title": "Anthropic ships Claude agent SDK update with Gemini model support",
+         "event": "Anthropic updated its agent SDK to call Gemini models",
+         "url": "https://wire.example/article/claude-agent-sdk-gemini",
+         "date_published": "2026-12-08"},
+    ]
+    corpus = [original, *fillers, repeat]
+    frequency = _frequency_of([{"fresh": corpus}])
+    phrases = research._event_phrase_frequency(corpus)
+    check(not research._cross_day_same_event(original, repeat, frequency, date(2026, 12, 16)),
+          "fixture no longer exercises the rare product-phrase launch match")
+    check(research._cross_day_same_event(original, repeat, frequency, date(2026, 12, 16), phrases),
+          "Gemini agent launch re-report was not matched to the published story")
+    late = {**repeat, "date_published": "2026-12-19"}
+    check(not research._cross_day_same_event(original, late, frequency, date(2026, 12, 20), phrases),
+          "rare product-phrase launch match ignored the cross-day date gap")
+    other_corpus = [original, *fillers, other_agent]
+    check(not research._cross_day_same_event(
+        original, other_agent, _frequency_of([{"fresh": other_corpus}]), date(2026, 12, 16),
+        research._event_phrase_frequency(other_corpus)),
+          "a different agent launch matched the Gemini agent story")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-15"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['ai-tech']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [original, *fillers],
+        }))
+        run_dir = root / catalog.TOPICS["agentic-platform"]["category"] / "2026-12-16"
+        run_dir.mkdir(parents=True)
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(
+                catalog.TOPICS["agentic-platform"],
+                [copy.deepcopy(repeat), copy.deepcopy(other_agent)], run_dir)
+        check([item["url"] for item in queue] == [other_agent["url"]], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == repeat["url"]
+              and rejected["matched_story"]["url"] == original["url"], rejected)
+
+
 def test_cross_day_restatement_blocks_rerun_four_days_later() -> None:
     """A re-report restating a published event is rejected beyond the two-day gap.
 
@@ -4802,6 +4886,7 @@ def main() -> None:
         test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog,
         test_cross_day_wording_dedup_rejects_security_incident_rereport,
         test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities,
+        test_cross_day_dedup_rejects_launch_naming_same_rare_product_phrase,
         test_cross_day_restatement_blocks_rerun_four_days_later,
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,

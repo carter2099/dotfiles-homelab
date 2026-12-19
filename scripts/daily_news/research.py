@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -81,6 +82,20 @@ _SECURITY_INCIDENT = re.compile(
     re.IGNORECASE,
 )
 _DISTINCTIVE_FIGURE = re.compile(r"(?<![\d.])\d+\.\d+(?!\.?\d)")
+# A product launch re-reported by another outlet can share neither a rare
+# headline word nor much wording with the published story: each word of the
+# product's name is common in the corpus ("Gemini", "agent") while the name as
+# a phrase is not (12-15/16: Google's Gemini agent launch ran in AI & Tech and
+# again as the Agents lead under "'Gemini agent' in the Gemini app is a new
+# continuous chat"). Within CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS, two launch reports
+# whose headlines both name the same corpus-rare two-word product phrase (one
+# word written as a name) are one event (_launches_same_rare_product).
+_LAUNCH_VERB = re.compile(
+    r"\b(?:launch(?:es|ed|ing)?|releas(?:e|es|ed|ing)|roll(?:s|ed|ing)?\s+out|rollouts?"
+    r"|introduc(?:e|es|ed|ing)|debut(?:s|ed|ing)?|unveil(?:s|ed|ing)?|ship(?:s|ped|ping)?"
+    r"|arriv(?:e|es|ed|ing)|available)\b",
+    re.IGNORECASE,
+)
 
 
 def _distinctive_figures(record: dict) -> set[str]:
@@ -174,6 +189,63 @@ def _restates_published_event(story: dict, item: dict, frequency: Any, story_tex
     counts, documents = frequency
     rare_limit = max(2, documents // 100)
     return sum(1 for token in covered if counts[token] <= rare_limit) >= CROSS_DAY_EVENT_STRONG_MIN_RARE
+
+
+def _event_phrases(text: Any, entity_only: bool = False) -> set[tuple[str, str]]:
+    """Adjacent word pairs of ``text``, normalized like news_publish._event_tokens.
+
+    A stopword or a word shorter than three letters breaks adjacency. With
+    ``entity_only``, a pair needs one word written as a name (capitalized,
+    mixed-case or alphanumeric).
+    """
+    from news_publish import _EVENT_STOPWORDS, _clean_text
+
+    pairs: set[tuple[str, str]] = set()
+    previous: tuple[str, bool] | None = None
+    for word in re.findall(r"[A-Za-z0-9]+", _clean_text(text)):
+        token = word.casefold()
+        if len(token) < 3 or token in _EVENT_STOPWORDS:
+            previous = None
+            continue
+        if len(token) > 4 and token.endswith("s"):
+            token = token[:-1]
+        named = word[0].isupper() or any(char.isdigit() for char in word)
+        if previous is not None and (not entity_only or previous[1] or named):
+            pairs.add((previous[0], token))
+        previous = (token, named)
+    return pairs
+
+
+def _event_phrase_frequency(records: list[dict]) -> Counter:
+    """Number of ``records`` whose title or event contains each adjacent word pair."""
+    counts: Counter = Counter()
+    for record in records:
+        counts.update(_event_phrases(record.get("title")) | _event_phrases(record.get("event")))
+    return counts
+
+
+def _launches_same_rare_product(story: dict, item: dict, frequency: Any,
+                                phrase_frequency: Counter) -> bool:
+    """Both report a launch and both headlines name one corpus-rare product phrase.
+
+    Requires news_publish.EVENT_MIN_SHARED_TOKENS shared title/event words, a launch
+    verb (_LAUNCH_VERB) in each record's title or event, and a word pair (see
+    _event_phrases, one word written as a name) in both titles that at most
+    ~1% of the event corpus uses in its title or event (the rare limit of
+    news_publish._same_event).
+    """
+    from news_publish import EVENT_MIN_SHARED_TOKENS, _story_event_tokens
+
+    if len(_story_event_tokens(story) & _story_event_tokens(item)) < EVENT_MIN_SHARED_TOKENS:
+        return False
+    for record in (story, item):
+        if not _LAUNCH_VERB.search(f"{record.get('title') or ''} {record.get('event') or ''}"):
+            return False
+    _, documents = frequency
+    rare_limit = max(2, documents // 100)
+    shared = (_event_phrases(story.get("title"), entity_only=True)
+              & _event_phrases(item.get("title"), entity_only=True))
+    return any(phrase_frequency[phrase] <= rare_limit for phrase in shared)
 
 
 def _security_incident_shared_rare(story: dict, item: dict, frequency: Any,
@@ -1582,7 +1654,8 @@ def _shares_named_entity(item: dict, story_text: str) -> bool:
     return bool(entities(item_text) & entities(story_text))
 
 
-def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: date) -> bool:
+def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: date,
+                          phrase_frequency: Counter | None = None) -> bool:
     """True when ``item`` re-reports the event of ``story``, published on an earlier day.
 
     Beyond news_publish._same_event, the two must share
@@ -1602,7 +1675,10 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     When news_publish._same_event fails only on its rare-headline-word gate, a
     candidate whose event terms all appear in the story and name a rare entity
     outside its own headline still counts, within the same date gap, as does a
-    re-report of the same security incident (_same_security_incident). A security
+    re-report of the same security incident (_same_security_incident), as does,
+    given the corpus ``phrase_frequency`` (_event_phrase_frequency), a launch whose
+    headline names the same corpus-rare product phrase (_launches_same_rare_product).
+    A security
     incident whose titles and events share CROSS_DAY_SECURITY_MIN_SHARED_RARE rare
     entities (_names_same_security_incident) matches at any date gap.
     A story whose URL is a live blog or other multi-development page
@@ -1638,6 +1714,10 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
                 and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
             return True
         if _names_same_security_incident(story, item, frequency):
+            return True
+        if (phrase_frequency is not None
+                and _launches_same_rare_product(story, item, frequency, phrase_frequency)
+                and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
             return True
         if not _shares_named_entity(item, story_text):
             return False
@@ -1804,6 +1884,7 @@ def phase_3_rank(
             "continuing_min_probability": attention.CONTINUING_MIN_PROBABILITY,
             "decisive_max_probability": attention.DECISIVE_MAX_PROBABILITY,
             "evidence_bridge_needs_rare_term": True,
+            "cross_day_launch_rare_phrase": True,
         },
     )
     state, cached = runtime.begin_or_load_phase(
@@ -1852,6 +1933,7 @@ def phase_3_rank(
     from news_publish import _frequency_of
 
     event_frequency = _frequency_of([{"fresh": event_corpus + eligible_fresh}])
+    phrase_frequency = _event_phrase_frequency(event_corpus + eligible_fresh)
     # A publisher re-dating the same article's URL (/2026/10/16/<slug> ->
     # /2026/10/17/<slug>) defeats exact key matches and often the wording test.
     recent_dateless = dateless_coverage_index(recent_coverage)
@@ -1886,7 +1968,8 @@ def phase_3_rank(
         if not matched:
             matched_story = next(
                 (story for story in recent_stories
-                 if _cross_day_same_event(story, item, event_frequency, issue_date)),
+                 if _cross_day_same_event(story, item, event_frequency, issue_date,
+                                          phrase_frequency)),
                 None,
             )
             if matched_story is not None:
