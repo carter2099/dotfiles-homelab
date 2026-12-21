@@ -1797,13 +1797,20 @@ def _names_rare_event_term(story: dict, rare_terms: list[str]) -> bool:
 # roundup, a same-event key of the 12-11 winners story, rejected the separate
 # Witcher 4 reveal). A single ledger key that a published story holds only as
 # same-event evidence (never as its own URL) does not make a candidate a repeat
-# when the candidate has corpus-rare event terms and none of them appears in
-# that story's title or event.
+# when the candidate has corpus-rare event terms, none of them appears in that
+# story's title or event, and the story shares less than news_publish's minimum
+# same-event title/event wording with the candidate. A re-report that restates
+# the event and adds one new detail keeps the bridge (12-16/17 AI & Tech: Trump's
+# G20 "globalist regime" AI remarks re-ran from Gizmodo with the declaration's
+# "voluntary cooperation" wording, a rare term the Guardian story never named).
 def _unsupported_evidence_bridge(
     item: dict, matched: list[str], evidence_owners: dict[str, list[dict]],
     published_keys: set[str], frequency: Any,
 ) -> bool:
-    """``matched`` is one evidence-only ledger key whose owners never name ``item``'s rare terms."""
+    """``matched`` is one evidence-only ledger key whose owners neither name ``item``'s
+    rare terms nor share the minimum same-event wording with it."""
+    from news_publish import EVENT_MIN_SHARED_TOKENS, EVENT_MIN_TOKEN_OVERLAP, _story_event_tokens
+
     if len(matched) != 1 or matched[0] in published_keys:
         return False
     owners = evidence_owners.get(matched[0])
@@ -1812,7 +1819,18 @@ def _unsupported_evidence_bridge(
     rare_terms = _rare_event_terms(item, frequency)
     if not rare_terms:
         return False
-    return not any(_names_rare_event_term(owner, rare_terms) for owner in owners)
+    if any(_names_rare_event_term(owner, rare_terms) for owner in owners):
+        return False
+    item_tokens = _story_event_tokens(item)
+    for owner in owners:
+        owner_tokens = _story_event_tokens(owner)
+        if not item_tokens or not owner_tokens:
+            continue
+        shared = item_tokens & owner_tokens
+        if (len(shared) >= EVENT_MIN_SHARED_TOKENS
+                and len(shared) / min(len(item_tokens), len(owner_tokens)) >= EVENT_MIN_TOKEN_OVERLAP):
+            return False
+    return True
 
 
 @runtime.track_phase_failure("rank")
@@ -1884,6 +1902,7 @@ def phase_3_rank(
             "continuing_min_probability": attention.CONTINUING_MIN_PROBABILITY,
             "decisive_max_probability": attention.DECISIVE_MAX_PROBABILITY,
             "evidence_bridge_needs_rare_term": True,
+            "evidence_bridge_kept_on_shared_wording": True,
             "cross_day_launch_rare_phrase": True,
         },
     )

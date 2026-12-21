@@ -821,6 +821,63 @@ def test_roundup_evidence_key_does_not_bridge_distinct_events() -> None:
         check(ignored["url"] == witcher and ignored["ignored_key"] == roundup, ignored)
 
 
+def test_evidence_key_rejects_restated_event_with_new_rare_term() -> None:
+    """A shared evidence key still rejects a re-report that adds one new rare detail.
+
+    Regression for 2026-12-16/17 AI & Tech: Trump's G20 "globalist regime" AI
+    remarks ran from the Guardian, then again from Gizmodo with the summit
+    declaration's "voluntary cooperation" wording; the shared businesstimes
+    evidence key was ignored because the Guardian story never named that term.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        today = "2026-12-17"
+        run_dir = root / catalog.TOPICS["ai-tech"]["category"] / today
+        run_dir.mkdir(parents=True)
+        bridge = "businesstimes.com.sg/international/global/trump-tells-g20-us-rejects-global-ai-regime"
+        guardian = "https://www.theguardian.com/us-news/2026/dec/16/trump-g20-ai-globalist-regime"
+        guardian_story = {
+            "title": "Trump tells G20 the US 'totally rejects' a globalist regime to restrict AI",
+            "event": "Trump tells the G20 summit the US totally rejects a globalist regime to "
+                     "over-regulate AI, saying guardrails depend on China",
+            "url": guardian, "editorial_significance": "high", "date_published": "2026-12-16",
+            "attention": {"status": "ok", "evidence": {"same_event_keys": [bridge]}},
+        }
+        curated = root / catalog.TOPICS["ai-tech"]["category"] / "2026-12-16"
+        curated.mkdir(parents=True)
+        (curated / "06-curated.json").write_text(json.dumps({"fresh": [guardian_story]}))
+        published = root / "news" / "publications" / "2026-12-16"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['ai-tech']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [guardian_story],
+        }))
+        gizmodo = "https://gizmodo.com/trump-g20-totally-rejects-globalist-ai-regime-voluntary-cooperation"
+        other = "https://example.com/2026/12/17/openai-norway-power"
+        fresh = [
+            {"title": "Trump says US 'totally rejects' globalist AI regime as G20 backs "
+                      "voluntary cooperation",
+             "event": "Trump tells G20 leaders the US rejects a globalist regime to restrict AI "
+                      "while the declaration urges voluntary cooperation",
+             "event_terms": ["voluntary cooperation", "G20 declaration"],
+             "url": gizmodo, "editorial_significance": "high", "date_published": "2026-12-17",
+             "attention": {"status": "ok", "evidence": {"same_event_keys": [
+                 contracts.coverage_key(gizmodo), bridge]}}},
+            {"title": "OpenAI signs data center power deal in Norway",
+             "event": "OpenAI agrees a hydropower supply deal for a Norwegian data center",
+             "url": other, "editorial_significance": "high", "date_published": "2026-12-17",
+             "attention": {"status": "ok", "evidence": {"same_event_keys": [
+                 contracts.coverage_key(other)]}}},
+        ]
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(catalog.TOPICS["ai-tech"], fresh, run_dir)
+        check([item["url"] for item in queue] == [other], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == gizmodo and rejected["matched_keys"] == [bridge], rejected)
+        check(artifact["recent_coverage_bridge_ignored"] == [],
+              artifact["recent_coverage_bridge_ignored"])
+
+
 def test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics() -> None:
     """Cross-day headline matching rejects re-publications, not new developments.
 
@@ -4882,6 +4939,7 @@ def main() -> None:
         test_cross_topic_blocks_earlier_sections_same_event_evidence,
         test_recent_publication_blocks_same_event_without_shared_keys,
         test_roundup_evidence_key_does_not_bridge_distinct_events,
+        test_evidence_key_rejects_restated_event_with_new_rare_term,
         test_cross_day_wording_dedup_keeps_new_events_in_continuing_topics,
         test_cross_day_wording_dedup_keeps_later_event_matched_to_live_blog,
         test_cross_day_wording_dedup_rejects_security_incident_rereport,
