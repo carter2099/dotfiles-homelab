@@ -1895,6 +1895,63 @@ def test_fetch_alternate_repeating_published_story_is_not_assigned() -> None:
               and rejected["matched_story"]["url"] == PHP_FLAWS_STORY["url"], rejected)
 
 
+def test_candidate_dropped_when_same_story_alternate_repeats_published_story() -> None:
+    """A candidate whose own wording misses the ledger is dropped when its alternate repeats.
+
+    Regression for 2026-12-18/19 World: Al Jazeera's report of the 12-17 Iran tanker
+    attacks published the day after splash247's; Phase 3 rejected two same-story
+    alternates as repeats of the splash247 story but kept the candidate.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-18"
+        published.mkdir(parents=True)
+        splash = "https://splash247.com/2026/12/18/eight-tankers-hit-as-iran-escalates-hormuz-campaign/"
+        (published / f"{catalog.TOPICS['world']['web_slug']}.json").write_text(json.dumps({
+            "status": "published",
+            "fresh": [{
+                "title": "Eight tankers hit as Iran escalates Hormuz campaign",
+                "event": "Iran hit at least eight tankers in 24 hours, setting the VLCC Mulberry "
+                         "ablaze with three crew missing",
+                "event_terms": ["VLCC Mulberry", "eight tankers"],
+                "url": splash, "editorial_significance": "high", "date_published": "2026-12-17",
+            }],
+        }))
+        run_dir = root / catalog.TOPICS["world"]["category"] / "2026-12-19"
+        run_dir.mkdir(parents=True)
+        candidate = {
+            "title": "Iran attacks most tankers in single day since start of war",
+            "event": "Iran attacked the largest number of tankers in one day since the war began",
+            "event_terms": ["Iran tanker attacks"],
+            "url": "https://www.aljazeera.com/news/2026/12/17/iran-attacks-most-tankers-in-single-day-since-start-of-war",
+            "editorial_significance": "high", "date_published": "2026-12-17",
+        }
+        alternate = {
+            "title": "Eight tankers hit as Iran escalates Hormuz campaign; VLCC Mulberry ablaze",
+            "event": "Iran attacked the largest number of tankers in a single day since the war began",
+            "event_terms": ["Iran tanker attacks", "VLCC Mulberry"],
+            "url": "https://www.ibtimes.example/iran-eight-tankers-hit-mulberry-ablaze-1",
+            "date_published": "2026-12-17",
+        }
+        unrelated = {
+            "title": "Chile elects new president in runoff",
+            "event": "Chilean voters elected a new president in a runoff",
+            "event_terms": ["Chile runoff"],
+            "url": "https://example.com/2026/12/18/chile-runoff",
+            "editorial_significance": "medium", "date_published": "2026-12-18",
+        }
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(
+                catalog.TOPICS["world"], [copy.deepcopy(candidate), copy.deepcopy(unrelated)],
+                run_dir, [copy.deepcopy(candidate), alternate, copy.deepcopy(unrelated)])
+        check([item["url"] for item in queue] == [unrelated["url"]], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == candidate["url"], rejected)
+        check(rejected["matched_alternate"]["url"] == alternate["url"], rejected)
+        check(rejected["matched_keys"] == [contracts.coverage_key(splash)], rejected)
+
+
 def test_phase_two_ledger_drops_redated_url_of_covered_article() -> None:
     """Phase 2's recent-coverage ledger drops a re-dated republication.
 
@@ -4960,6 +5017,7 @@ def main() -> None:
         test_recent_publication_blocks_repeat_of_announced_future_mandate,
         test_recent_publication_blocks_repeat_sharing_precise_figures,
         test_fetch_alternate_repeating_published_story_is_not_assigned,
+        test_candidate_dropped_when_same_story_alternate_repeats_published_story,
         test_phase_two_ledger_drops_redated_url_of_covered_article,
         test_phase_two_shared_url_findings_keep_their_own_metadata,
         test_phase_two_drops_unidentified_shared_url_finding,

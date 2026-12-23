@@ -2025,10 +2025,52 @@ def phase_3_rank(
             }
         return rejection
 
+    # A candidate whose own wording misses the ledger is still a repeat when a
+    # wording-verified same-story alternate (another outlet's headline for its
+    # event) repeats a covered story (12-18/19 World ran the 12-17 Iran tanker
+    # attacks twice: two alternates were caught as repeats, the candidate was not).
+    # Research alternates passed PAYWALL_ALTERNATE_MIN_OVERLAP on title+event;
+    # an attention URL carries only a headline, so its headline must overlap the
+    # candidate's as much. A Jev-"same" row alone is not enough (10-23 AI & Tech:
+    # an unrelated PHP-flaws headline sat among the NSA advisory's rows).
+    research_alternates = _research_alternates(alternate_findings)
+    alternate_blocked = other_topic_urls | recent_coverage
+
+    def _repeat_via_alternate(item: dict) -> dict | None:
+        title_tokens = set(attention_match.toks(item.get("title", "")))
+        found: list[dict] = []
+
+        def verified_repeat(view: dict) -> dict | None:
+            if found:
+                return found[0]
+            if view.get("origin") != "research":
+                other = set(attention_match.toks(view.get("title", "")))
+                union = title_tokens | other
+                if not union or len(title_tokens & other) / len(union) < PAYWALL_ALTERNATE_MIN_OVERLAP:
+                    return None
+            rejection = _repeat_of(view)
+            if rejection is not None:
+                found.append(rejection)
+            return rejection
+
+        _alternate_candidates(item, research_alternates, alternate_blocked, verified_repeat)
+        if not found:
+            return None
+        via = found[0]
+        rejection = {
+            "url": item.get("url", ""), "title": item.get("title", ""),
+            "matched_keys": via["matched_keys"],
+            "rejection_reason": f"same-story alternate repeats coverage: {via['rejection_reason']}",
+            "matched_alternate": {"url": via["url"], "title": via["title"]},
+        }
+        if "matched_story" in via:
+            rejection["matched_story"] = via["matched_story"]
+        return rejection
+
     recent_coverage_rejected = []
     kept_fresh = []
     for item in eligible_fresh:
-        rejection = _repeat_of(item)
+        rejection = _repeat_of(item) or _repeat_via_alternate(item)
         if rejection is None:
             kept_fresh.append(item)
             continue
