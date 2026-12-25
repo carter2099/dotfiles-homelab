@@ -13,6 +13,7 @@
     "help wanted",
     "invalid",
     "question",
+    "security-watch",
     "wontfix"
   ],
   "repo": "carter2099/opencode-go-proxy",

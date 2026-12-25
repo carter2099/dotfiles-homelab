@@ -96,6 +96,7 @@ scripts/.claude-digests-backup/
 /.config/opencode-go-api-key-old
 /.config/rpiv-web-tools/
 /.omp/agent/*.db*
+/.omp/agent/*.lock
 /.omp/agent/blobs/
 /.omp/agent/cache/
 /.omp/agent/custom-session-files/

@@ -18,6 +18,7 @@
     "invalid",
     "javascript",
     "question",
+    "security-watch",
     "wontfix"
   ],
   "repo": "carter2099/herdr-web-client",
