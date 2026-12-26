@@ -473,7 +473,7 @@ REPORT_KEYS = {"schema", "generated_at", "mode", "breaker", "sources", "findings
 STOPGAP_KEYS = {"id", "component", "cves", "description", "since", "remove", "doc", "status"}
 FINDING_KEYS = {"key", "component", "exposure", "package", "version", "fixed", "fix_available", "cves",
                 "advisories", "kev", "zero_wire", "severity", "summary", "reach", "urgency", "reasons",
-                "first_seen", "status", "other_packages"}
+                "first_seen", "status", "other_packages", "default_gem"}
 
 
 class ReportTests(_StoreCase):

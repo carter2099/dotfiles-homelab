@@ -18,7 +18,9 @@ version):
                  its ``ruby:<version><suffix>`` image is on Docker Hub and ruby/setup-ruby can
                  install it
   gem-update     ``bundle lock --update <gem> --conservative --patch|--minor --strict`` (never
-                 a major upgrade); every gem must then resolve at least its fixed version
+                 a major upgrade); every gem must then resolve at least its fixed version.  A
+                 Ruby default gem origin/main's Gemfile.lock does not list is refused with an
+                 alert naming the Gemfile line that fixes it (``bundle lock`` cannot move it)
 
 Ecosystems in a component's ``pin_owner`` are never edited: once origin/main's lockfile
 resolves a fixed version the plan is deploy-only, until then it refuses with the owner's
@@ -586,6 +588,23 @@ def _edit_kind(finding: Finding, spec: ComponentSpec) -> tuple[str | None, str]:
     if pkg.is_runtime and pkg.name == "ruby":
         return "ruby-version", ""
     return None, f"no repo edit for ecosystem {pkg.ecosystem}"
+
+
+def _default_gem_hints(findings: list[Finding]) -> list[str]:
+    """Why default gems outside Gemfile.lock get no gem-update, and the Gemfile line fixing
+    every finding of each (its largest smallest-fix)."""
+    needs: dict[tuple[str, str], str | None] = {}
+    for finding in findings:
+        pkg = finding.package
+        need = _smallest_fixed_above(finding.fixed_versions, pkg.version)
+        key = (pkg.name, pkg.version)
+        needs[key] = _max_version(needs.get(key), need) if need else needs.get(key)
+    hints = []
+    for (name, version), need in needs.items():
+        line = f'gem "{name}", ">= {need}"' if need else f'gem "{name}" (once a fixed release exists)'
+        hints.append(f"{name} {version} is a Ruby default gem not in Gemfile.lock; add {line} "
+                     "to the Gemfile (or a Ruby with a fixed default)")
+    return hints
 
 
 # pin_owner ecosystem -> (repo-relative lockfile on origin/main, parser of its packages)
@@ -1303,9 +1322,13 @@ class RepoPrPlaybook:
         by_gem: dict[str, list[Finding]] = {}
         stale: list[tuple[Finding, str, str]] = []
         skipped: list[str] = []
+        defaults: list[Finding] = []
         for finding in group:
             name = finding.package.name
             have = resolved.get(name)
+            if have is None and finding.package.is_default_gem:
+                defaults.append(finding)
+                continue
             if have is None:
                 skipped.append(f"{name} is not in origin/main:Gemfile.lock of {spec.repo}")
                 continue
@@ -1331,6 +1354,7 @@ class RepoPrPlaybook:
                 raise RuntimeError(f"rubygems.org names no release date for {name} {target}")
             bumps.append([name, resolved[name], target, strategy, needs[name]])
             published = max(published, model.iso(model.parse_iso(created)))
+        skipped = _default_gem_hints(defaults) + skipped
         if not bumps and not stale:
             return Refusal(self.id, spec.id, skipped[0])
         findings = [f for name, *_ in bumps for f in by_gem[name]] + [f for f, _, _ in stale]

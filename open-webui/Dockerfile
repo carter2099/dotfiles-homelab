@@ -17,6 +17,8 @@ RUN set -eux; \
 # is installed only when the base ships that package at a lower version on the
 # same major.minor line; anything else (absent, already newer, other line) is
 # skipped, so a newer base never gets downgraded or crosses a minor line.
+# A `# allow-cross-line: <name>` line (Carter's explicit approval) lifts the
+# same-line rule for that package only; it is still never downgraded.
 # `pip check` must pass or the build fails.
 COPY pip-security.txt /tmp/pip-security.txt
 RUN <<'EOF'
@@ -29,7 +31,13 @@ import sys
 from pip._vendor.packaging.version import Version
 
 pins = []
-for raw in open("/tmp/pip-security.txt"):
+lines = open("/tmp/pip-security.txt").read().splitlines()
+cross = set()
+for raw in lines:
+    m = re.fullmatch(r"\s*#\s*allow-cross-line:\s*([A-Za-z0-9][A-Za-z0-9._-]*)\b.*", raw)
+    if m:
+        cross.add(re.sub(r"[-_.]+", "-", m.group(1)).lower())
+for raw in lines:
     line = raw.split("#", 1)[0].strip()
     if not line:
         continue
@@ -44,7 +52,7 @@ for raw in open("/tmp/pip-security.txt"):
         continue
     if have >= want:
         print(f"pip-security: skip {name}: base ships {have} >= {want}")
-    elif have.release[:2] != want.release[:2]:
+    elif have.release[:2] != want.release[:2] and re.sub(r"[-_.]+", "-", name).lower() not in cross:
         print(f"pip-security: skip {name}: {have} -> {want} crosses a minor line")
     else:
         print(f"pip-security: {name} {have} -> {want}")

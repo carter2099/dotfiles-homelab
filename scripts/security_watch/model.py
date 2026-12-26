@@ -34,6 +34,9 @@ def parse_iso(value: str | None) -> datetime | None:
 # Non-OSV runtimes use ecosystem "runtime" and name = the runtime id ("php", "node",
 # "bun", ...); they are matched by runtime release checks and GitHub repo advisories.
 RUNTIME_ECOSYSTEM = "runtime"
+# Location suffix of a Ruby default gem the app's Gemfile.lock does not list: Bundler loads
+# the Ruby's built-in version, and only a Gemfile line (never ``bundle lock``) moves it.
+DEFAULT_GEM_SUFFIX = ":default-gem"
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,10 @@ class Package:
     @property
     def is_runtime(self) -> bool:
         return self.ecosystem == RUNTIME_ECOSYSTEM
+
+    @property
+    def is_default_gem(self) -> bool:
+        return self.ecosystem == "RubyGems" and self.location.endswith(DEFAULT_GEM_SUFFIX)
 
     def ident(self) -> str:
         return f"{self.ecosystem}/{self.name}@{self.version}"

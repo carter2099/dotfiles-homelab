@@ -10,7 +10,7 @@ import subprocess  # noqa: E402
 import unittest  # noqa: E402
 from datetime import timedelta  # noqa: E402
 
-from security_watch import config, inventory, model, net, rubysec, scan  # noqa: E402
+from security_watch import config, inventory, model, net, rubysec, scan, selfcheck  # noqa: E402
 from security_watch.model import Finding, Package, Plan, Refusal  # noqa: E402
 from security_watch.playbooks_repo import RepoPrPlaybook, gem_target, replace_ruby_mentions  # noqa: E402
 from test_security_watch_playbooks_repo import (  # noqa: E402
@@ -113,6 +113,22 @@ class ScanRubysecTests(unittest.TestCase):
         self.assertNotIn("blog", result.complete)
         self.assertIn("bundler-audit unavailable", result.unknown[0]["reason"])
 
+    def test_default_gems_are_matched_like_lockfile_gems(self):
+        psych = Package("RubyGems", "psych", "5.2.2", location="blog-web-1" + model.DEFAULT_GEM_SUFFIX)
+        seen = []
+
+        def audit(pkgs):
+            seen.extend(pkgs)
+            return [audit_result("psych", "5.2.2", "cc8r-2g8f-7gh9", [">= 5.5.4"], "high")]
+        with FeedPatch():
+            result = scan.scan([make_inventory("blog", NET_SSH, psych)], {"blog": spec("blog")}, store=FakeStore(),
+                               fetch=FakeOSV([], {}), now=NOW, audit=audit)
+        self.assertIn(psych, seen)
+        [finding] = result.findings
+        self.assertEqual(finding.package, psych)
+        self.assertTrue(finding.package.is_default_gem)
+        self.assertEqual(finding.fixed_versions, ["5.5.4"])
+
 
 class CiGatedPrioritizeTests(unittest.TestCase):
     def rate(self, exposure, gated, **kw):
@@ -162,6 +178,44 @@ class RepoCollectorTests(TempHomeTestCase):
         self.assertEqual(inv.status, "partial")
         self.assertIn("runtime ruby", inv.reason)
 
+    def test_default_gems_come_from_the_pinned_ruby_installed_locally(self):
+        other = self.home / ".rbenv/versions/3.4.11/bin/ruby"
+        pinned = self.home / ".rbenv/versions/3.4.12/bin/ruby"
+        for path in (other, pinned):
+            path.parent.mkdir(parents=True)
+            path.write_text("#!/bin/sh\n")
+        files = {"Gemfile.lock": lock(net_ssh="7.3.8", json="2.16.0"), ".ruby-version": "3.4.12\n"}
+        ruby_calls = []
+
+        def responder(argv, kw):
+            if argv[0].endswith("/bin/ruby"):
+                ruby_calls.append(argv)
+                return 0, "json 2.9.1\npsych 5.2.2\n"
+            if "rev-parse" in argv:
+                return 0, SHA + "\n"
+            if "show" in argv:
+                path = argv[-1].split(":", 1)[1]
+                return (0, files[path]) if path in files else (128, "")
+            return None
+        inv = inventory.collect(SPECS["delta-neutral"], run=FakeRun(responder), now=NOW)
+        self.assertEqual(inv.status, "ok", inv.reason)
+        self.assertEqual(ruby_calls, [[str(pinned), "-e", inventory.DEFAULT_GEMS_SCRIPT]])
+        self.assertEqual({p for p in inv.packages if p.is_default_gem},
+                         {Package("RubyGems", "psych", "5.2.2", location=f"delta_neutral@{SHA[:7]}:default-gem")})
+        self.assertNotIn("default_gems_gap", inv.meta)
+
+    def test_pinned_ruby_not_installed_is_a_coverage_gap(self):
+        (self.home / ".rbenv/versions/3.4.11/bin").mkdir(parents=True)
+        (self.home / ".rbenv/versions/3.4.11/bin/ruby").write_text("#!/bin/sh\n")
+        inv = self.collect({"Gemfile.lock": lock(net_ssh="7.3.8"), ".ruby-version": "3.4.12\n"})
+        self.assertEqual(inv.status, "ok", inv.reason)
+        self.assertFalse([p for p in inv.packages if p.is_default_gem])   # never 3.4.11's versions
+        store = type("Store", (), {"inventories": lambda self: [inv]})()
+        [gap] = selfcheck.coverage_gaps(store, {"delta-neutral": SPECS["delta-neutral"]})
+        self.assertEqual((gap["component"], gap["runtime"], gap["path"]),
+                         ("delta-neutral", "ruby", "~/.rbenv/versions/3.4.12/bin/ruby"))
+        self.assertIn("rbenv install 3.4.12", gap["detail"])
+
 
 class GemUpdatePlanTests(TempHomeTestCase):
     def plan(self, findings, gemfile, gem_versions):
@@ -202,6 +256,27 @@ class GemUpdatePlanTests(TempHomeTestCase):
         self.assertIsInstance(result, Refusal)
         self.assertTrue(result.alert)
         self.assertIn("needs a major upgrade from 7.3.0", result.reason)
+
+    def test_a_default_gem_outside_the_lockfile_is_refused_with_the_gemfile_line(self):
+        psych = Package("RubyGems", "psych", "5.2.2", location="blog-web-1" + model.DEFAULT_GEM_SUFFIX)
+        group = [gem_finding("blog", "psych", "5.2.2", ["5.5.4"], "GHSA-cc8r-2g8f-7gh9"),
+                 gem_finding("blog", "psych", "5.2.2", ["5.5.5"], "GHSA-g66p-mmhj-j648")]
+        for f in group:
+            f.package = psych
+        result = self.plan(group, lock(rack="3.2.4"), {})
+        self.assertIsInstance(result, Refusal)
+        self.assertTrue(result.alert)
+        self.assertEqual(result.reason, 'psych 5.2.2 is a Ruby default gem not in Gemfile.lock; add gem "psych", '
+                                        '">= 5.5.5" to the Gemfile (or a Ruby with a fixed default)')
+        self.assertEqual(self.fetched, [])
+
+    def test_a_default_gem_already_shadowed_on_origin_main_is_deploy_only(self):
+        f = gem_finding("blog", "psych", "5.2.2", ["5.5.4"], "GHSA-cc8r-2g8f-7gh9")
+        f.package = Package("RubyGems", "psych", "5.2.2", location="blog-web-1" + model.DEFAULT_GEM_SUFFIX)
+        part = RepoPrPlaybook()._plan_gem_update([f], SPECS["blog"], make_ctx(FakeRun()),
+                                                 lambda path: lock(psych="5.5.5"))
+        self.assertEqual(part["stale"], "Gemfile.lock already resolves psych 5.5.5")
+        self.assertTrue(part["deploy_only"])
 
     def test_gem_target_ignores_prereleases(self):
         self.assertEqual(gem_target("net-ssh", "7.3.0", "7.3.5", NET_SSH_VERSIONS)[:2], ("7.3.10", "patch"))

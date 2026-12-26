@@ -95,6 +95,12 @@ class UnexercisedTests(unittest.TestCase):
         fixed = FakeStore(findings=[finding("delta-neutral", status="fixed")])
         self.assertEqual(selfcheck.unexercised(fixed, specs), [])
 
+    def test_a_default_gem_finding_does_not_make_repo_pr_actionable(self):
+        f = finding("delta-neutral")
+        f.package = model.Package("RubyGems", "psych", "5.2.2", location="delta_neutral@abc1234:default-gem")
+        specs = {"delta-neutral": SPECS["delta-neutral"]}
+        self.assertEqual(selfcheck.unexercised(FakeStore(findings=[f]), specs), [])
+
 
 class CoverageGapTests(unittest.TestCase):
     def gaps(self, inventories, specs=None):

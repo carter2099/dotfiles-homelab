@@ -1,6 +1,8 @@
 """Inventory of what is DEPLOYED: host dpkg + running kernel, container OS/pip/gem/Go
 packages, host Go binaries, venvs, runtimes, the rig (when it runs Linux), and the
 origin/main of repos released for others to run (``repo``: Gemfile.lock + pinned runtimes).
+Next to a Gemfile.lock, the Ruby's default gems the lockfile does not list are inventoried
+too (location ``...:default-gem``): Bundler loads their built-in versions.
 
 Every collector returns an ``Inventory``; failures yield status "unknown" (nothing
 usable) or "partial" (some parts missing) with a non-empty reason.  ``collect``
@@ -24,7 +26,7 @@ from typing import Any, Callable, Sequence
 
 from security_watch import config, net
 from security_watch.config import ComponentSpec
-from security_watch.model import Inventory, Package, RUNTIME_ECOSYSTEM
+from security_watch.model import DEFAULT_GEM_SUFFIX, Inventory, Package, RUNTIME_ECOSYSTEM
 
 Run = Callable[..., subprocess.CompletedProcess]
 
@@ -59,6 +61,13 @@ _GEM_PLATFORM = re.compile(r"-[A-Za-z].*$")
 _BINNMU = re.compile(r"\+b\d+$")
 _GIT_SHA = re.compile(r"\b[0-9a-f]{40}\b")
 REVISION_CMD_TIMEOUT = 30
+# Prints "name version" for every default gem of the Ruby that runs it.  Bundler activates a
+# default gem's built-in version unless Gemfile.lock lists the gem (the blog loaded default
+# psych 5.2.2 with three open GHSAs that neither this scan nor bundler-audit saw, Dec 2026);
+# bundled (non-default) gems outside the lockfile are not loadable under Bundler.
+DEFAULT_GEMS_SCRIPT = 'Gem::Specification.each { |s| puts "#{s.name} #{s.version}" if s.default_gem? }'
+DEFAULT_GEMS_TIMEOUT = 60
+_DEFAULT_GEM_LINE = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+) (?P<version>\d[0-9A-Za-z.]*)$")
 
 
 def _log(message: str) -> None:
@@ -326,6 +335,29 @@ def parse_gemfile_lock(text: str, location: str = "") -> list[Package]:
             seen.add(key)
             out.append(Package("RubyGems", key[0], key[1], location=location))
     return out
+
+
+def parse_default_gems(text: str) -> list[tuple[str, str]]:
+    """``DEFAULT_GEMS_SCRIPT`` output -> [(name, version)]."""
+    out: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        m = _DEFAULT_GEM_LINE.match(line.strip())
+        if m and (m.group("name"), m.group("version")) not in out:
+            out.append((m.group("name"), m.group("version")))
+    return out
+
+
+def _default_gems(b: "_Builder", argv: list[str], run: Run, lock_gems: list[Package], location: str,
+                  what: str, env: dict | None = None) -> None:
+    """Default gems listed by ``argv`` that ``lock_gems`` does not shadow, as RubyGems packages."""
+    proc = run(argv, timeout=DEFAULT_GEMS_TIMEOUT, env=env)
+    listed = parse_default_gems(proc.stdout or "") if proc.returncode == 0 else []
+    if not listed:
+        b.fail(f"default gems of {what} unknown ({_err(proc)})")
+        return
+    shadowed = {p.name for p in lock_gems}
+    b.packages.extend(Package("RubyGems", name, version, location=location)
+                      for name, version in sorted(listed) if name not in shadowed)
 
 
 def go_stdlib_version(raw: str) -> str:
@@ -611,6 +643,9 @@ def _collect_container(spec: ComponentSpec, run: Run, fetch, now: datetime) -> I
             gems = parse_gemfile_lock(text, f"{container}:{lock}") if text is not None else []
             if not gems:
                 b.fail(f"{lock} unreadable or empty")
+            else:
+                _default_gems(b, ["docker", "exec", container, "ruby", "-e", DEFAULT_GEMS_SCRIPT], run, gems,
+                              f"{container}{DEFAULT_GEM_SUFFIX}", f"the Ruby in {container}")
             b.packages.extend(gems)
 
         paths = _as_list(spec.get("container_go_binaries"))
@@ -863,20 +898,50 @@ def _collect_repo(spec: ComponentSpec, run: Run, fetch, now: datetime) -> Invent
         return result.stdout if result.returncode == 0 else None
 
     lock = spec.get("gemfile_lock")
+    gems: list[Package] = []
     if lock:
         text = show(lock)
         gems = parse_gemfile_lock(text, f"{spec.repo}@{sha[:7]}:{lock}") if text is not None else []
         if not gems:
             b.fail(f"origin/main:{lock} unreadable or empty")
         b.packages.extend(gems)
-    for name, path in (spec.get("repo_runtimes") or {}).items():
+    runtimes = spec.get("repo_runtimes") or {}
+    pinned: dict[str, str] = {}
+    for name, path in runtimes.items():
         text = show(str(path))
         version = version_token(text) if text is not None else ""
         if version:
+            pinned[name] = version
             b.packages.append(Package(RUNTIME_ECOSYSTEM, name, version, location=f"{spec.repo}@{sha[:7]}:{path}"))
         else:
             b.fail(f"runtime {name}: no version in origin/main:{path}")
+    if gems:
+        _repo_default_gems(b, spec, sha, gems, pinned.get("ruby"), "ruby" in runtimes, run)
     return b.build()
+
+
+def _repo_default_gems(b: _Builder, spec: ComponentSpec, sha: str, gems: list[Package], ruby: str | None,
+                       declared: bool, run: Run) -> None:
+    """Default gems of the Ruby origin/main pins, read from the same Ruby installed under rbenv.
+    Without that exact Ruby the gap is recorded (``meta.default_gems_gap``, a self-check coverage
+    gap); another Ruby's default gem versions would be a guess."""
+    if ruby is None:
+        if not declared:
+            b.meta["default_gems_gap"] = {
+                "path": "", "detail": "Gemfile.lock without a pinned Ruby (`repo_runtimes.ruby`): "
+                                      "default gems the lockfile does not list are not inventoried"}
+        return   # a declared but unreadable pin already made the inventory partial
+    binary = config.home() / ".rbenv" / "versions" / ruby / "bin" / "ruby"
+    if not binary.is_file():
+        b.meta["default_gems_gap"] = {
+            "path": f"~/.rbenv/versions/{ruby}/bin/ruby",
+            "detail": f"Ruby {ruby} (origin/main pin) is not installed locally, so its default gems are not "
+                      f"inventoried: `rbenv install {ruby}`"}
+        return
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("RUBYOPT", "RUBYLIB", "RBENV_VERSION") and not k.startswith("BUNDLE_")}
+    _default_gems(b, [str(binary), "-e", DEFAULT_GEMS_SCRIPT], run, gems,
+                  f"{spec.repo}@{sha[:7]}{DEFAULT_GEM_SUFFIX}", f"Ruby {ruby}", env=env)
 
 
 _COLLECTORS: dict[str, Callable[[ComponentSpec, Run, Any, datetime], Inventory]] = {

@@ -342,6 +342,7 @@ class ContainerTests(HomeTestCase):
             ("docker", "exec", "blog-web-1", "cat", "/etc/os-release"): proc(DEBIAN13_OS),
             ("docker", "exec", "blog-web-1", "dpkg-query"): proc(dpkg_row("ii ", "brotli", "1.0.9-2", "libbrotli1:amd64", "1.0.9-2+b6")),
             ("docker", "exec", "blog-web-1", "cat", "/rails/Gemfile.lock"): proc(lock),
+            ("docker", "exec", "blog-web-1", "ruby", "-e"): proc("rack 3.1.0\n"),
             ("docker", "exec", "blog-web-1", "sh", "-c"): proc(thrust + "\n"),
             ("docker", "cp"): docker_cp_writer({thrust: b"\x7fELF thrust"}),
             (self.go, "version", "-m"): go_version_m,
@@ -353,6 +354,34 @@ class ContainerTests(HomeTestCase):
         self.assertIn(Package("RubyGems", "rack", "3.2.4", location="blog-web-1:/rails/Gemfile.lock"), inv.packages)
         self.assertEqual(inv.meta["binaries"][0]["path"], thrust)
         self.assertIn(Package("Go", "stdlib", "1.27.3", location=f"blog-web-1:{thrust}"), inv.packages)
+
+    def blog_with_default_gems(self, ruby_out):
+        lock = ("GEM\n  remote: https://rubygems.org/\n  specs:\n    json (2.16.0)\n    rack (3.2.4)\n\n"
+                "PLATFORMS\n  x86_64-linux\n")
+        run = FakeRun({
+            ("docker", "inspect"): inspect_out(),
+            ("docker", "exec", "blog-web-1", "cat", "/etc/os-release"): proc(DEBIAN13_OS),
+            ("docker", "exec", "blog-web-1", "dpkg-query"): proc(dpkg_row("ii ", "brotli", "1.0.9-2", "libbrotli1:amd64", "1.0.9-2")),
+            ("docker", "exec", "blog-web-1", "cat", "/rails/Gemfile.lock"): proc(lock),
+            ("docker", "exec", "blog-web-1", "ruby", "-e", inventory.DEFAULT_GEMS_SCRIPT): ruby_out,
+        })
+        s = spec("blog", "container", container="blog-web-1", gemfile_lock="/rails/Gemfile.lock")
+        return inventory.collect(s, run=run, now=NOW)
+
+    def test_default_gems_outside_the_lockfile_are_inventoried(self):
+        inv = self.blog_with_default_gems(proc("json 2.9.1\npsych 5.2.2\nuri 1.0.4\n"))
+        self.assertEqual(inv.status, "ok", inv.reason)
+        defaults = {p for p in inv.packages if p.is_default_gem}
+        self.assertEqual(defaults, {Package("RubyGems", "psych", "5.2.2", location="blog-web-1:default-gem"),
+                                    Package("RubyGems", "uri", "1.0.4", location="blog-web-1:default-gem")})
+        # json is in Gemfile.lock, so Bundler loads the locked 2.16.0, never the default 2.9.1.
+        self.assertEqual({p.version for p in inv.packages if p.name == "json"}, {"2.16.0"})
+
+    def test_failed_default_gem_listing_degrades_to_partial(self):
+        inv = self.blog_with_default_gems(proc(rc=126, stderr="ruby: not found"))
+        self.assertEqual(inv.status, "partial")
+        self.assertIn("default gems of the Ruby in blog-web-1 unknown", inv.reason)
+        self.assertIn(Package("RubyGems", "rack", "3.2.4", location="blog-web-1:/rails/Gemfile.lock"), inv.packages)
 
     def test_stopped_container_is_unknown(self):
         run = FakeRun({("docker", "inspect"): inspect_out(running=False, status="exited")})

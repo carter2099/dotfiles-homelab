@@ -44,6 +44,8 @@ def finding_row(f: model.Finding, specs: Any) -> dict:
         "exposure": spec.exposure if spec else "",
         "package": f"{f.package.ecosystem}/{f.package.name}",
         "version": f.package.version,
+        # A Ruby default gem outside Gemfile.lock: fixed by a Gemfile line, never automatically.
+        "default_gem": f.package.is_default_gem,
         "fixed": list(f.fixed_versions),
         "fix_available": bool(f.fix_available),
         "cves": list(f.cves),

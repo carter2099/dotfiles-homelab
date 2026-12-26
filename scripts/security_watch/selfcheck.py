@@ -11,7 +11,9 @@ steward's nightly email (contract with ``steward/report.py``):
                    nothing to fix cannot be exercised, so listing it is noise.
 ``coverage_gaps``  interpreters a container ships outside any OS package with no advisory
                    source and no ``runtime_waivers`` entry (Ruby2Shell went unflagged on the
-                   blog for a week because its source-built Ruby was not inventoried).
+                   blog for a week because its source-built Ruby was not inventoried), and
+                   repo components whose pinned Ruby is not installed locally, so the default
+                   gems Bundler would load are not inventoried (``meta.default_gems_gap``).
 ``tooling``        the external tools scans depend on, against their declared versions.
 
 Results are cached in kv ``selfcheck`` and refreshed at most every ``INTERVAL``.
@@ -82,7 +84,8 @@ def unexercised(store, specs: dict) -> list[dict]:
     fixable: set[tuple[str, str]] = set()
     for f in store.open_findings():
         spec = specs.get(f.component_id)
-        if spec is not None and f.status == "affected" and f.fix_available:
+        # A default gem outside Gemfile.lock needs a Gemfile line from Carter: repo-pr refuses it.
+        if spec is not None and f.status == "affected" and f.fix_available and not f.package.is_default_gem:
             playbook = act.select_playbook(f, spec)
             if playbook:
                 fixable.add((playbook, spec.id))
@@ -98,6 +101,10 @@ def coverage_gaps(store, specs: dict) -> list[dict]:
         spec = specs.get(inv.component_id)
         if spec is None:
             continue
+        gap = (inv.meta or {}).get("default_gems_gap")
+        if isinstance(gap, dict):
+            rows.append({"component": spec.id, "name": _name(spec), "runtime": "ruby",
+                         "path": str(gap.get("path") or ""), "detail": str(gap.get("detail") or "")})
         error = (inv.meta or {}).get("interpreters_error")
         if error:
             rows.append({"component": spec.id, "name": _name(spec), "runtime": "", "path": "",

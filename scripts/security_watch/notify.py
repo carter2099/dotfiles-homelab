@@ -171,7 +171,8 @@ def _exposure(spec) -> str:
 
 def _details(f: model.Finding) -> list[str]:
     pkg = f.package
-    parts = [f"{pkg.ecosystem}/{pkg.name} {pkg.version}" + (f" ({pkg.binary})" if pkg.binary else ""),
+    note = "Ruby default gem, not in Gemfile.lock" if pkg.is_default_gem else pkg.binary
+    parts = [f"{pkg.ecosystem}/{pkg.name} {pkg.version}" + (f" ({note})" if note else ""),
              "fixed in " + (", ".join(f.fixed_versions) if f.fixed_versions else "no release yet")]
     ids = list(f.cves) + [a for a in f.advisory_ids if a not in f.cves]
     if ids:
