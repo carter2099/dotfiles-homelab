@@ -73,6 +73,14 @@ CROSS_DAY_EVENT_STRONG_MIN_RARE = 2
 # breaching the CIA, the FBI and the Agriculture Department re-ran three days later
 # as TNW's write-up naming the tool, Artex, in a headline the original lacked).
 CROSS_DAY_SECURITY_MIN_SHARED_RARE = 2
+# A re-report from another outlet can share too little wording for every test
+# above while both name the event's calendar date and one corpus-rare event word
+# (12-23/24 Gaming: Pure Xbox's "Xbox CTO Explains What Caused The December 22nd
+# Server Outage" re-ran as GamesRadar's "Xbox outage is now over for 'most
+# players'", event "Xbox network outage on December 22, 2026"). Two records whose
+# titles/events name the same past day, share a named entity and share a
+# corpus-rare title/event word (not a month or number) report one event, at any
+# date gap within the dedup window (_names_same_dated_event).
 # Dotted acronyms ("C.I.A.", "F.B.I.") collapse to their letters before entity
 # extraction so NYT house style matches other outlets' "CIA"/"FBI".
 _DOTTED_ACRONYM = re.compile(r"\b(?:[A-Za-z]\.){2,}")
@@ -1654,6 +1662,41 @@ def _shares_named_entity(item: dict, story_text: str) -> bool:
     return bool(entities(item_text) & entities(story_text))
 
 
+_MONTH_TOKENS = frozenset(
+    "january february march april may june july august september october november december "
+    "jan feb mar apr jun jul aug sep sept oct nov dec".split()
+)
+
+
+def _names_same_dated_event(story: dict, item: dict, frequency: Any,
+                            story_day: date, item_day: date) -> bool:
+    """Both titles/events name one past calendar day, a shared entity and a rare event word.
+
+    The shared day must be on or before each record's own date (a reported event,
+    not a scheduled one). The shared word is a title/event token of both records
+    that at most ~1% of the event corpus uses (the rare limit of
+    news_publish._same_event), excluding month names and tokens with digits; the
+    shared entity follows _shares_named_entity.
+    """
+    from news_publish import _story_event_tokens
+
+    def named_days(record: dict, record_day: date) -> set[date]:
+        text = f"{record.get('title') or ''} {record.get('event') or ''}"
+        return {named for named in _named_dates(text, record_day) if named <= record_day}
+
+    if not named_days(story, story_day) & named_days(item, item_day):
+        return False
+    if not _shares_named_entity(item, f"{story.get('title') or ''} {story.get('event') or ''}"):
+        return False
+    counts, documents = frequency
+    rare_limit = max(2, documents // 100)
+    return any(
+        counts[token] <= rare_limit
+        for token in _story_event_tokens(story) & _story_event_tokens(item)
+        if token not in _MONTH_TOKENS and not any(char.isdigit() for char in token)
+    )
+
+
 def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: date,
                           phrase_frequency: Counter | None = None) -> bool:
     """True when ``item`` re-reports the event of ``story``, published on an earlier day.
@@ -1678,6 +1721,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     re-report of the same security incident (_same_security_incident), as does,
     given the corpus ``phrase_frequency`` (_event_phrase_frequency), a launch whose
     headline names the same corpus-rare product phrase (_launches_same_rare_product).
+    Titles/events naming the same past calendar day, a shared entity and a shared
+    corpus-rare word (_names_same_dated_event) match at any date gap.
     A security
     incident whose titles and events share CROSS_DAY_SECURITY_MIN_SHARED_RARE rare
     entities (_names_same_security_incident) matches at any date gap.
@@ -1714,6 +1759,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
                 and abs((item_day - story_day).days) <= CROSS_DAY_EVENT_MAX_DATE_GAP_DAYS):
             return True
         if _names_same_security_incident(story, item, frequency):
+            return True
+        if _names_same_dated_event(story, item, frequency, story_day, item_day):
             return True
         if (phrase_frequency is not None
                 and _launches_same_rare_product(story, item, frequency, phrase_frequency)
@@ -1904,6 +1951,7 @@ def phase_3_rank(
             "evidence_bridge_needs_rare_term": True,
             "evidence_bridge_kept_on_shared_wording": True,
             "cross_day_launch_rare_phrase": True,
+            "cross_day_same_dated_event": True,
         },
     )
     state, cached = runtime.begin_or_load_phase(

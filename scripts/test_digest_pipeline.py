@@ -1208,6 +1208,88 @@ def test_cross_day_dedup_rejects_launch_naming_same_rare_product_phrase() -> Non
               and rejected["matched_story"]["url"] == original["url"], rejected)
 
 
+def test_cross_day_dedup_rejects_rereport_naming_same_rare_term_and_event_date() -> None:
+    """Another outlet's report of a published incident naming its date is a repeat.
+
+    Regression for 2026-12-23/24 Gaming: Pure Xbox's "Xbox CTO Explains What Caused
+    The December 22nd Server Outage" ran on 12-23, then GamesRadar's earlier-stage
+    report of the same December 22 outage ran on 12-24. The two share only "Xbox"
+    and the rare "outage" in their wording. An Xbox outage on another date, and an
+    Xbox story naming the same date with no shared rare term, must pass.
+    """
+    from news_publish import _frequency_of
+
+    original = {
+        "title": "Xbox CTO Explains What Caused The December 22nd Server Outage",
+        "event": "Xbox CTO explains the cause of the December 22 Xbox network outage",
+        "summary": "Xbox's CTO explained what caused the roughly six-hour Xbox network outage "
+                   "on December 22, in which sign-in and online play failed for players.",
+        "url": "https://www.purexbox.com/news/2026/12/xbox-cto-explains-december-22nd-outage",
+        "editorial_significance": "medium", "date_published": "2026-12-23",
+    }
+    repeat = {
+        "title": "Xbox outage is now over for 'most players' after a day of failed sign-ins",
+        "event": "Xbox network outage on December 22, 2026 blocks sign-ins and access to "
+                 "digital games",
+        "event_terms": ["Xbox network", "sign-ins", "digital games"],
+        "url": "https://www.gamesradar.com/games/xbox/xbox-outage-is-now-over-for-most-players/",
+        "editorial_significance": "medium", "date_published": "2026-12-22",
+    }
+    other_date = {
+        "title": "Xbox network outage knocks Game Pass offline for hours",
+        "event": "Xbox network outage on December 2, 2026 takes Game Pass offline",
+        "url": "https://wire.example/article/xbox-outage-december-2",
+        "editorial_significance": "medium", "date_published": "2026-12-23",
+    }
+    same_day_other = {
+        "title": "Xbox Game Pass adds Hollow Knight Silksong on December 22",
+        "event": "Hollow Knight Silksong joined Xbox Game Pass on December 22, 2026",
+        "url": "https://wire.example/article/game-pass-silksong-december-22",
+        "editorial_significance": "medium", "date_published": "2026-12-23",
+    }
+    fillers = [
+        {"title": "Xbox Game Pass December wave two revealed",
+         "event": "Microsoft revealed the second December wave of Xbox Game Pass games",
+         "url": "https://wire.example/article/game-pass-december-wave-two",
+         "date_published": "2026-12-16"},
+        {"title": "Xbox handheld price cut announced for the holidays",
+         "event": "Microsoft cut the price of its Xbox handheld for the holidays",
+         "url": "https://wire.example/article/xbox-handheld-price-cut",
+         "date_published": "2026-12-18"},
+        {"title": "Xbox Series X stock returns at major retailers",
+         "event": "Xbox Series X consoles returned to stock at major US retailers",
+         "url": "https://wire.example/article/xbox-series-x-stock",
+         "date_published": "2026-12-19"},
+    ]
+    corpus = [original, *fillers, repeat]
+    frequency = _frequency_of([{"fresh": corpus}])
+    check(research._cross_day_same_event(original, repeat, frequency, date(2026, 12, 24)),
+          "December 22 Xbox outage re-report was not matched to the published story")
+    for candidate, label in ((other_date, "an Xbox outage on another date"),
+                             (same_day_other, "an unrelated Xbox story naming the same date")):
+        other_corpus = [original, *fillers, candidate]
+        check(not research._cross_day_same_event(
+            original, candidate, _frequency_of([{"fresh": other_corpus}]), date(2026, 12, 24)),
+              f"{label} matched the December 22 outage story")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-23"
+        published.mkdir(parents=True)
+        (published / f"{catalog.TOPICS['gaming']['web_slug']}.json").write_text(json.dumps({
+            "status": "published", "fresh": [original, *fillers],
+        }))
+        run_dir = root / catalog.TOPICS["gaming"]["category"] / "2026-12-24"
+        run_dir.mkdir(parents=True)
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(catalog.TOPICS["gaming"], [copy.deepcopy(repeat)], run_dir)
+        check(queue == [], f"December 22 outage re-report reached the fetch queue: {queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == repeat["url"]
+              and rejected["matched_story"]["url"] == original["url"], rejected)
+
+
 def test_cross_day_restatement_blocks_rerun_four_days_later() -> None:
     """A re-report restating a published event is rejected beyond the two-day gap.
 
@@ -5002,6 +5084,7 @@ def main() -> None:
         test_cross_day_wording_dedup_rejects_security_incident_rereport,
         test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities,
         test_cross_day_dedup_rejects_launch_naming_same_rare_product_phrase,
+        test_cross_day_dedup_rejects_rereport_naming_same_rare_term_and_event_date,
         test_cross_day_restatement_blocks_rerun_four_days_later,
         test_normalize_quantities_collapses_number_unit_spellings,
         test_cross_day_event_terms_match_number_unit_spellings,
