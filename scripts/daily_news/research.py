@@ -2081,12 +2081,19 @@ def phase_3_rank(
     # an attention URL carries only a headline, so its headline must overlap the
     # candidate's as much. A Jev-"same" row alone is not enough (10-23 AI & Tech:
     # an unrelated PHP-flaws headline sat among the NSA advisory's rows).
+    # An attention headline below that overlap (a candidate leading with a new
+    # angle) still counts when the repeat is corroborated: the candidate's own
+    # title+event wording overlaps the covered story's as much, or alternates
+    # from at least two other publishers repeat the same covered story (12-27
+    # World re-ran the 12-24 Farm Bill signing; 12-27 AI & Tech re-ran the 12-26
+    # Agents EIM-1 report: their alternates were caught, the candidates were not).
     research_alternates = _research_alternates(alternate_findings)
     alternate_blocked = other_topic_urls | recent_coverage
 
     def _repeat_via_alternate(item: dict) -> dict | None:
         title_tokens = set(attention_match.toks(item.get("title", "")))
         found: list[dict] = []
+        unverified: list[dict] = []
 
         def verified_repeat(view: dict) -> dict | None:
             if found:
@@ -2095,20 +2102,47 @@ def phase_3_rank(
                 other = set(attention_match.toks(view.get("title", "")))
                 union = title_tokens | other
                 if not union or len(title_tokens & other) / len(union) < PAYWALL_ALTERNATE_MIN_OVERLAP:
-                    return None
+                    rejection = _repeat_of(view)
+                    if rejection is not None:
+                        unverified.append(rejection)
+                    return rejection
             rejection = _repeat_of(view)
             if rejection is not None:
                 found.append(rejection)
             return rejection
 
         _alternate_candidates(item, research_alternates, alternate_blocked, verified_repeat)
+        corroboration = ""
+        if not found:
+            item_tokens = _story_tokens(item)
+            publishers: dict[tuple[str, ...], dict[str, dict]] = {}
+            for candidate in unverified:
+                story = candidate.get("matched_story")
+                if story is not None:
+                    story_tokens = _story_tokens(story)
+                    union = item_tokens | story_tokens
+                    if union and len(item_tokens & story_tokens) / len(union) >= PAYWALL_ALTERNATE_MIN_OVERLAP:
+                        found.append(candidate)
+                        corroboration = "candidate wording matches the covered story"
+                        break
+                domain = attention_match.registrable_domain(candidate["url"])
+                publishers.setdefault(tuple(candidate["matched_keys"]), {}).setdefault(domain, candidate)
+            if not found:
+                for by_domain in publishers.values():
+                    if len(by_domain) >= 2:
+                        found.append(next(iter(by_domain.values())))
+                        corroboration = f"{len(by_domain)} publishers' alternates repeat it"
+                        break
         if not found:
             return None
         via = found[0]
+        reason = f"same-story alternate repeats coverage: {via['rejection_reason']}"
+        if corroboration:
+            reason += f" ({corroboration})"
         rejection = {
             "url": item.get("url", ""), "title": item.get("title", ""),
             "matched_keys": via["matched_keys"],
-            "rejection_reason": f"same-story alternate repeats coverage: {via['rejection_reason']}",
+            "rejection_reason": reason,
             "matched_alternate": {"url": via["url"], "title": via["title"]},
         }
         if "matched_story" in via:

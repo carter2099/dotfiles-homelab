@@ -2034,6 +2034,120 @@ def test_candidate_dropped_when_same_story_alternate_repeats_published_story() -
         check(rejected["matched_keys"] == [contracts.coverage_key(splash)], rejected)
 
 
+def test_candidate_with_new_angle_dropped_when_corroborated_alternate_repeats() -> None:
+    """A new-angle headline cannot re-run a story its alternates repeat.
+
+    Regression for 2026-12-24/27 World: the farm bill signing ran again under a
+    California/Schiff headline; its attention alternates were caught as repeats
+    of the 12-24 CBS story but failed the headline-overlap gate against the
+    candidate, so the candidate itself was kept.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-24"
+        published.mkdir(parents=True)
+        cbs = "https://www.cbsnews.com/news/trump-signs-farm-bill-mar-a-lago/"
+        (published / f"{catalog.TOPICS['world']['web_slug']}.json").write_text(json.dumps({
+            "status": "published",
+            "fresh": [{
+                "title": "Trump signs sweeping 5-year farm bill at Mar-a-Lago",
+                "event": "President Trump signed the five-year $1.4 trillion farm bill "
+                         "at Mar-a-Lago on December 23",
+                "event_terms": ["farm bill", "Mar-a-Lago signing"],
+                "url": cbs, "editorial_significance": "high", "date_published": "2026-12-23",
+            }],
+        }))
+        run_dir = root / catalog.TOPICS["world"]["category"] / "2026-12-27"
+        run_dir.mkdir(parents=True)
+        candidate = {
+            "title": "Trump signs 2026 Farm Bill, enacting California priorities "
+                     "championed by Sen. Adam Schiff",
+            "event": "Trump signed the five-year $1.4 trillion farm bill, which includes "
+                     "California priorities",
+            "event_terms": ["2026 Farm Bill", "California priorities"],
+            "url": "https://www.ivpressonline.com/news/trump-signs-2026-farm-bill-schiff",
+            "editorial_significance": "high", "date_published": "2026-12-26",
+            "attention": {"status": "ok", "evidence": {"same_event_urls": [
+                {"url": "https://www.agweb.com/news/policy/trump-signs-farm-bill-mar-a-lago",
+                 "domain": "agweb.com", "source": "panel",
+                 "title": "Trump signs sweeping five-year farm bill at Mar-a-Lago"},
+            ]}},
+        }
+        unrelated = {
+            "title": "Chile elects new president in runoff",
+            "event": "Chilean voters elected a new president in a runoff",
+            "event_terms": ["Chile runoff"],
+            "url": "https://example.com/2026/12/26/chile-runoff",
+            "editorial_significance": "medium", "date_published": "2026-12-26",
+        }
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(
+                catalog.TOPICS["world"], [copy.deepcopy(candidate), copy.deepcopy(unrelated)],
+                run_dir, [copy.deepcopy(candidate), copy.deepcopy(unrelated)])
+        check([item["url"] for item in queue] == [unrelated["url"]], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == candidate["url"], rejected)
+        check(rejected["matched_keys"] == [contracts.coverage_key(cbs)], rejected)
+
+
+def test_candidate_dropped_when_two_publishers_alternates_repeat_story() -> None:
+    """Two publishers' alternates repeating one covered story drop a new-angle candidate.
+
+    Regression for 2026-12-26/27: Agents ran OpenAI's EIM-1 report on 12-26 and
+    AI & Tech re-ran it on 12-27 under a different headline angle.
+    """
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        published = root / "news" / "publications" / "2026-12-26"
+        published.mkdir(parents=True)
+        original = "https://www.digitaltrends.com/computing/openai-eim-1-report-wedding-daughter-model/"
+        (published / f"{catalog.TOPICS['agentic-platform']['web_slug']}.json").write_text(json.dumps({
+            "status": "published",
+            "fresh": [{
+                "title": "OpenAI EIM-1 report describes a wedding and a 'daughter' model",
+                "event": "OpenAI published its EIM-1 report describing an agent that planned "
+                         "a wedding and trained a daughter model",
+                "event_terms": ["EIM-1 report", "daughter model"],
+                "url": original, "editorial_significance": "high", "date_published": "2026-12-26",
+            }],
+        }))
+        run_dir = root / catalog.TOPICS["ai-tech"]["category"] / "2026-12-27"
+        run_dir.mkdir(parents=True)
+        candidate = {
+            "title": "OpenAI's strangest experiment yet raises questions about autonomy",
+            "event": "Gizmodo examined what OpenAI's newest research says about how far "
+                     "autonomous systems should go",
+            "event_terms": ["OpenAI autonomy research"],
+            "url": "https://gizmodo.com/openai-strangest-experiment-autonomy-2000700001",
+            "editorial_significance": "high", "date_published": "2026-12-27",
+            "attention": {"status": "ok", "evidence": {"same_event_urls": [
+                {"url": "https://www.theverge.com/ai/openai-eim-1-report-wedding-daughter-model",
+                 "domain": "theverge.com", "source": "panel",
+                 "title": "OpenAI EIM-1 report: agent planned a wedding, trained a 'daughter' model"},
+                {"url": "https://www.engadget.com/ai/openai-eim-1-daughter-model-wedding-1200.html",
+                 "domain": "engadget.com", "source": "panel",
+                 "title": "OpenAI's EIM-1 report details a wedding and a 'daughter' model"},
+            ]}},
+        }
+        unrelated = {
+            "title": "Nvidia ships new datacenter GPU",
+            "event": "Nvidia began shipping a new datacenter GPU",
+            "event_terms": ["Nvidia datacenter GPU"],
+            "url": "https://example.com/2026/12/27/nvidia-gpu",
+            "editorial_significance": "medium", "date_published": "2026-12-27",
+        }
+        with patch.object(runtime, "DIGESTS_DIR", root):
+            queue = research.phase_3_rank(
+                catalog.TOPICS["ai-tech"], [copy.deepcopy(candidate), copy.deepcopy(unrelated)],
+                run_dir, [copy.deepcopy(candidate), copy.deepcopy(unrelated)])
+        check([item["url"] for item in queue] == [unrelated["url"]], f"queue={queue!r}")
+        artifact = json.loads((run_dir / "03-urls-ranked.json").read_text())
+        (rejected,) = artifact["recent_coverage_rejected"]
+        check(rejected["url"] == candidate["url"], rejected)
+        check(rejected["matched_keys"] == [contracts.coverage_key(original)], rejected)
+
+
 def test_phase_two_ledger_drops_redated_url_of_covered_article() -> None:
     """Phase 2's recent-coverage ledger drops a re-dated republication.
 
@@ -5101,6 +5215,8 @@ def main() -> None:
         test_recent_publication_blocks_repeat_sharing_precise_figures,
         test_fetch_alternate_repeating_published_story_is_not_assigned,
         test_candidate_dropped_when_same_story_alternate_repeats_published_story,
+        test_candidate_with_new_angle_dropped_when_corroborated_alternate_repeats,
+        test_candidate_dropped_when_two_publishers_alternates_repeat_story,
         test_phase_two_ledger_drops_redated_url_of_covered_article,
         test_phase_two_shared_url_findings_keep_their_own_metadata,
         test_phase_two_drops_unidentified_shared_url_finding,
