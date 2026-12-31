@@ -1,0 +1,11 @@
+[Unit]
+Description=Record new @mlosap daily cybersecurity-advice posts in ~/notes
+Wants=network-online.target
+After=network-online.target
+OnFailure=notify-failure@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/scripts/mlosap_advice.py
+# The script retries a failing feed for up to 2 h (FEED_RETRY_SECONDS).
+TimeoutStartSec=2h30min

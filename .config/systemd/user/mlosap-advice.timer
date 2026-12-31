@@ -1,0 +1,11 @@
+[Unit]
+Description=Check @mlosap for new cybersecurity-advice posts daily at 21:00 America/New_York
+
+[Timer]
+# 30 s past a quarter hour, when FxTwitter's flaky timeline lookups usually work.
+OnCalendar=*-*-* 21:00:30 America/New_York
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

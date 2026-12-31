@@ -19,6 +19,7 @@ homelab-steward-resume.timer
 homelab-steward.timer
 hyperliquid-sdk.timer
 llm-proxy.service
+mlosap-advice.timer
 omp-login-web.service
 opencode-go-proxy.service
 prompt-guard.service
