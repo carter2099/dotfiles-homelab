@@ -1593,6 +1593,20 @@ def _reported_event_text(story: dict, story_day: date, item_day: date) -> str:
     return " ".join([str(story.get("title") or ""), str(story.get("event") or ""), *reported])
 
 
+def _headline_previews_event(story: dict, story_day: date, item_day: date) -> bool:
+    """The story's title or event is itself a preview of a development by ``item_day``.
+
+    It names a date after ``story_day`` that is on or before ``item_day``: the
+    story put that development on the calendar, it did not report it (12-23/28
+    AI & Tech: npcobserver's "NPCSC Session Watch", whose event placed China's
+    draft AI Law on the Standing Committee agenda for December 28-31, rejected
+    the draft's actual submission and first reading). A title/event naming only
+    dates after ``item_day`` stays matchable, as in _reported_event_text.
+    """
+    text = f"{story.get('title') or ''} {story.get('event') or ''}"
+    return any(story_day < named <= item_day for named in _named_dates(text, story_day))
+
+
 def _distinctive_event_terms_match(story: dict, item: dict, frequency: Any, story_text: str) -> bool:
     """news_publish._same_event without its rare-headline-word gate: the two share
     its minimum title/event wording, every event term of ``item`` appears in
@@ -1734,6 +1748,9 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     Event terms never match a summary sentence that previews a later development
     (a future marker or a date after the story's day) unless every such date is
     also after the candidate's: the story set that event up, it did not report it.
+    Likewise a story whose title or event itself previews a development dated after
+    the story's day and on or before the candidate's (_headline_previews_event)
+    matches the candidate only by shared URL key.
     The wording tests (news_publish._same_event, the event-terms match and the
     restatement) also require a shared named entity (_shares_named_entity).
     """
@@ -1749,6 +1766,8 @@ def _cross_day_same_event(story: dict, item: dict, frequency: Any, issue_date: d
     item_day = item_date.date() if item_date else issue_date - timedelta(days=1)
     story_day = story_date.date() if story_date else item_day
     if item_day > story_day and is_non_article_page(story.get("url", "")):
+        return False
+    if _headline_previews_event(story, story_day, item_day):
         return False
     if not _shares_distinctive_figures(story, item):
         story_text = _reported_event_text(story, story_day, item_day)

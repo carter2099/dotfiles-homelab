@@ -1056,6 +1056,45 @@ def test_cross_day_wording_dedup_rejects_security_incident_rereport() -> None:
         check(rejected["matched_story"]["url"] == original["url"], rejected)
 
 
+def test_cross_day_dedup_keeps_event_previewed_by_published_agenda() -> None:
+    """An agenda preview does not make the previewed development a repeat.
+
+    Regression for 2026-12-23/29 AI & Tech: npcobserver's "NPCSC Session Watch"
+    placed China's draft AI Law on the Standing Committee agenda for December
+    28-31; technode's 12-28 report of the draft's submission for first review was
+    rejected as the same event.
+    """
+    from news_publish import _frequency_of
+
+    preview = {
+        "title": "NPCSC Session Watch: Draft AI Law heads to December 28 session",
+        "event": "China places its draft Artificial Intelligence Law on the NPC Standing "
+                 "Committee agenda for December 28-31",
+        "summary": "The NPC Standing Committee will meet from December 28 to 31 to review "
+                   "13 bills, including the draft Artificial Intelligence Law.",
+        "url": "https://npcobserver.com/2026/12/23/npcsc-session-watch-december-2026",
+        "editorial_significance": "high", "date_published": "2026-12-23",
+    }
+    submission = {
+        "title": "China submits draft AI law for first review",
+        "event": "China submits its draft Artificial Intelligence Law to the NPC Standing "
+                 "Committee for first review on December 28",
+        "event_terms": ["draft Artificial Intelligence Law", "NPC Standing Committee",
+                        "first review"],
+        "url": "https://technode.com/2026/12/28/china-submits-draft-ai-law-for-first-review",
+        "editorial_significance": "high", "date_published": "2026-12-28",
+    }
+    frequency = _frequency_of([{"fresh": [preview, submission]}])
+    with patch.object(research, "_headline_previews_event", return_value=False):
+        check(research._cross_day_same_event(preview, submission, frequency, date(2026, 12, 29)),
+              "fixture no longer reproduces the agenda-preview rejection")
+    check(not research._cross_day_same_event(preview, submission, frequency, date(2026, 12, 29)),
+          "draft AI Law submission was rejected as the agenda preview's event")
+    reprint = {**preview, "url": "https://npcobserver.com/2026/12/23/npcsc-session-watch-december-2026"}
+    check(research._cross_day_same_event(preview, reprint, frequency, date(2026, 12, 29)),
+          "same-URL repeat of the preview was not matched")
+
+
 def test_cross_day_dedup_rejects_security_incident_naming_same_rare_entities() -> None:
     """A security-incident re-report naming the same rare entities repeats beyond the gap.
 
@@ -5278,6 +5317,7 @@ def main() -> None:
         test_asset_cdn_urls_rejected,
         test_proxy_5xx_retry_with_backoff,
         test_omp_login_models_never_post_to_proxy,
+        test_cross_day_dedup_keeps_event_previewed_by_published_agenda,
     ]
     for test in tests:
         test()
